@@ -172,9 +172,7 @@ func TestReconcileLeavesForeignPolicyAlone(t *testing.T) {
 	foreign.Spec.Priority = 500
 	must(t, testClient.Create(t.Context(), foreign))
 
-	if err := reconcile(t, isolation); !errors.Is(err, errPolicyNotOurs) {
-		t.Errorf("error = %v, want %v", err, errPolicyNotOurs)
-	}
+	mustReconcile(t, isolation)
 
 	if got := getPolicy(t, isolation.Name).Spec.Priority; got != 500 {
 		t.Errorf("foreign policy was changed: priority = %d, want 500", got)
@@ -182,9 +180,23 @@ func TestReconcileLeavesForeignPolicyAlone(t *testing.T) {
 
 	mustGet(t, isolation)
 
-	condition := meta.FindStatusCondition(isolation.Status.Conditions, srev1alpha1.ConditionPolicyApplied)
-	if condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != "PolicyNameTaken" {
-		t.Errorf("condition = %+v, want False with reason PolicyNameTaken", condition)
+	wantPolicyFailure(t, isolation, "PolicyNameTaken")
+}
+
+func TestReconcileReportsInvalidSelectorInsteadOfClaimingIsolation(t *testing.T) {
+	t.Parallel()
+
+	isolation := gatewayFromDashboard()
+	isolation.Name = "invalid-selector"
+	isolation.Spec.A.Selector.MatchLabels = map[string]string{"app": "not a valid value!"}
+	must(t, testClient.Create(t.Context(), isolation))
+
+	mustReconcile(t, isolation)
+	wantPolicyFailure(t, isolation, "InvalidSelector")
+
+	err := testClient.Get(t.Context(), client.ObjectKeyFromObject(isolation), &policyv1beta1.ClusterNetworkPolicy{})
+	if !apierrors.IsNotFound(err) {
+		t.Errorf("error = %v, want no policy for a selector that cannot match", err)
 	}
 }
 
@@ -200,6 +212,8 @@ func TestReconcileReportsSelectorThatMatchesNothing(t *testing.T) {
 	if !meta.IsStatusConditionFalse(isolation.Status.Conditions, srev1alpha1.ConditionPodsMatched) {
 		t.Errorf("PodsMatched should be false when side B has no pods: %+v", isolation.Status.Conditions)
 	}
+
+	wantWarning(t, isolation, "matches no pods")
 }
 
 func TestReconcileDoesNotRestorePolicyDuringDeletion(t *testing.T) {
@@ -227,6 +241,35 @@ func TestReconcileWarnsAboutPodsPolicyCannotIsolate(t *testing.T) {
 
 	mustReconcile(t, isolation)
 	wantWarning(t, isolation, "1 matched pod(s) use the node's network")
+}
+
+func TestReconcileWarnsAboutPodsReachableThroughNodes(t *testing.T) {
+	t.Parallel()
+
+	isolation := createIsolation(t)
+	createPod(t, isolation.Spec.A.Namespace, "gateway", func(pod *corev1.Pod) {
+		pod.Spec.Containers[0].Ports = []corev1.ContainerPort{{ContainerPort: 80, HostPort: 8080}}
+	})
+	createPod(t, isolation.Spec.B.Namespace, "dashboard")
+
+	for name, app := range map[string]string{"exposed": "dashboard", "unrelated": "other"} {
+		must(t, testClient.Create(t.Context(), &corev1.Service{
+			Name: name, Namespace: isolation.Spec.B.Namespace,
+			Spec: corev1.ServiceSpec{
+				Type: corev1.ServiceTypeNodePort, Selector: map[string]string{"app": app},
+				Ports: []corev1.ServicePort{{Port: 80}},
+			},
+		}))
+	}
+
+	mustReconcile(t, isolation)
+	wantWarning(t, isolation, "hostPort of pod "+isolation.Spec.A.Namespace+"/gateway")
+	wantWarning(t, isolation, "Service "+isolation.Spec.B.Namespace+"/exposed")
+
+	warning := meta.FindStatusCondition(isolation.Status.Conditions, srev1alpha1.ConditionWarning)
+	if strings.Contains(warning.Message, "unrelated") {
+		t.Errorf("warning = %q, want no mention of a Service for other pods", warning.Message)
+	}
 }
 
 func TestReconcileWarnsAboutPodsOnBothSides(t *testing.T) {
@@ -283,6 +326,12 @@ func TestAPIServerRejectsUnsafeSpecs(t *testing.T) {
 	tests := map[string]func(*srev1alpha1.WorkloadIsolationSpec){
 		"empty selector":    func(spec *srev1alpha1.WorkloadIsolationSpec) { spec.A.Selector = metav1.LabelSelector{} },
 		"missing namespace": func(spec *srev1alpha1.WorkloadIsolationSpec) { spec.B.Namespace = "" },
+		"unknown operator": func(spec *srev1alpha1.WorkloadIsolationSpec) {
+			spec.A.Selector.MatchExpressions = []metav1.LabelSelectorRequirement{
+				{Key: "tier", Operator: "in", Values: []string{"web"}},
+			}
+		},
+		"invalid namespace": func(spec *srev1alpha1.WorkloadIsolationSpec) { spec.A.Namespace = "Tenant_A" },
 		"identical sides":   func(spec *srev1alpha1.WorkloadIsolationSpec) { spec.B = *spec.A.DeepCopy() },
 	}
 
@@ -321,6 +370,16 @@ func installAdmissionPolicy(t *testing.T) {
 		object := &unstructured.Unstructured{}
 		must(t, yaml.Unmarshal([]byte(document), object))
 		must(t, testClient.Create(t.Context(), object))
+	}
+}
+
+func wantPolicyFailure(t *testing.T, isolation *srev1alpha1.WorkloadIsolation, reason string) {
+	t.Helper()
+	mustGet(t, isolation)
+
+	condition := meta.FindStatusCondition(isolation.Status.Conditions, srev1alpha1.ConditionPolicyApplied)
+	if condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != reason {
+		t.Errorf("condition = %+v, want False with reason %s", condition, reason)
 	}
 }
 

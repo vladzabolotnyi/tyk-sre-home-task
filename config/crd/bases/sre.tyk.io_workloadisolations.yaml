@@ -64,6 +64,7 @@ spec:
                   namespace:
                     maxLength: 63
                     minLength: 1
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                     type: string
                   selector:
                     description: Selector must not be empty, because Kubernetes reads
@@ -118,6 +119,9 @@ spec:
                       rule: (has(self.matchLabels) && size(self.matchLabels) > 0)
                         || (has(self.matchExpressions) && size(self.matchExpressions)
                         > 0)
+                    - message: operator must be In, NotIn, Exists or DoesNotExist
+                      rule: '!has(self.matchExpressions) || self.matchExpressions.all(e,
+                        e.operator in [''In'', ''NotIn'', ''Exists'', ''DoesNotExist''])'
                 required:
                 - namespace
                 - selector
@@ -129,6 +133,7 @@ spec:
                   namespace:
                     maxLength: 63
                     minLength: 1
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                     type: string
                   selector:
                     description: Selector must not be empty, because Kubernetes reads
@@ -183,6 +188,9 @@ spec:
                       rule: (has(self.matchLabels) && size(self.matchLabels) > 0)
                         || (has(self.matchExpressions) && size(self.matchExpressions)
                         > 0)
+                    - message: operator must be In, NotIn, Exists or DoesNotExist
+                      rule: '!has(self.matchExpressions) || self.matchExpressions.all(e,
+                        e.operator in [''In'', ''NotIn'', ''Exists'', ''DoesNotExist''])'
                 required:
                 - namespace
                 - selector

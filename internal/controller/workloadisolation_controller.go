@@ -27,7 +27,10 @@ import (
 // Pods are not watched, so their counts in status can be this old.
 const podCountRefresh = 30 * time.Second
 
-var errPolicyNotOurs = errors.New("a ClusterNetworkPolicy with this name exists and belongs to something else")
+var (
+	errPolicyNotOurs   = errors.New("a ClusterNetworkPolicy with this name exists and belongs to something else")
+	errInvalidSelector = errors.New("nothing is isolated, because a selector is invalid")
+)
 
 // WorkloadIsolationReconciler keeps the cluster in line with WorkloadIsolation objects.
 type WorkloadIsolationReconciler struct {
@@ -38,7 +41,7 @@ type WorkloadIsolationReconciler struct {
 // +kubebuilder:rbac:groups=sre.tyk.io,resources=workloadisolations/status,verbs=update
 // +kubebuilder:rbac:groups=sre.tyk.io,resources=workloadisolations/finalizers,verbs=update
 // +kubebuilder:rbac:groups=policy.networking.k8s.io,resources=clusternetworkpolicies,verbs=get;list;watch;create;update
-// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=pods;services,verbs=list;watch
 
 // Reconcile brings the cluster in line with one WorkloadIsolation and is safe to repeat.
 func (r *WorkloadIsolationReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -57,16 +60,14 @@ func (r *WorkloadIsolationReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	}
 
 	before := isolation.Status.DeepCopy()
-	policyErr := r.ensurePolicy(ctx, &isolation)
-	setPolicyApplied(&isolation, policyErr)
-	podsErr := r.observePods(ctx, &isolation)
+	isolateErr := r.isolate(ctx, &isolation)
 
 	var statusErr error
 	if !equality.Semantic.DeepEqual(before, &isolation.Status) {
 		statusErr = r.Status().Update(ctx, &isolation)
 	}
 
-	if err := errors.Join(policyErr, podsErr, statusErr); err != nil {
+	if err := errors.Join(isolateErr, statusErr); err != nil {
 		return ctrl.Result{}, fmt.Errorf("reconcile WorkloadIsolation: %w", err)
 	}
 
@@ -87,9 +88,29 @@ func (r *WorkloadIsolationReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return nil
 }
 
+func (r *WorkloadIsolationReconciler) isolate(ctx context.Context, isolation *srev1alpha1.WorkloadIsolation) error {
+	policyErr := r.ensurePolicy(ctx, isolation)
+	setPolicyApplied(isolation, policyErr)
+
+	if errors.Is(policyErr, errInvalidSelector) {
+		return nil
+	}
+
+	// Status reports this, and the next regular check is soon enough to try again.
+	if errors.Is(policyErr, errPolicyNotOurs) {
+		policyErr = nil
+	}
+
+	return errors.Join(policyErr, r.observePods(ctx, isolation))
+}
+
 func (r *WorkloadIsolationReconciler) ensurePolicy(
 	ctx context.Context, isolation *srev1alpha1.WorkloadIsolation,
 ) error {
+	if err := validateSelectors(&isolation.Spec); err != nil {
+		return err
+	}
+
 	desired := buildPolicy(isolation)
 	policy := &policyv1beta1.ClusterNetworkPolicy{Name: desired.Name}
 
@@ -121,9 +142,16 @@ func (r *WorkloadIsolationReconciler) observePods(ctx context.Context, isolation
 		return err
 	}
 
+	exposedA, errA := exposures(ctx, r.Client, isolation.Spec.A.Namespace, podsA)
+	exposedB, errB := exposures(ctx, r.Client, isolation.Spec.B.Namespace, podsB)
+
+	if err := errors.Join(errA, errB); err != nil {
+		return err
+	}
+
 	isolation.Status.PodsA, isolation.Status.PodsB = int64(len(podsA)), int64(len(podsB))
 	setPodsMatched(isolation)
-	setWarning(isolation, podsA, podsB)
+	setWarning(isolation, podsA, podsB, slices.Concat(exposedA, exposedB))
 
 	return nil
 }
@@ -146,6 +174,19 @@ func (r *WorkloadIsolationReconciler) activePods(
 	return slices.DeleteFunc(pods.Items, func(pod corev1.Pod) bool { return isFinished(&pod) }), nil
 }
 
+// Some mistakes get past the API server, and a policy with a broken selector
+// would exist without blocking anything.
+func validateSelectors(spec *srev1alpha1.WorkloadIsolationSpec) error {
+	_, errA := metav1.LabelSelectorAsSelector(&spec.A.Selector)
+	_, errB := metav1.LabelSelectorAsSelector(&spec.B.Selector)
+
+	if err := errors.Join(errA, errB); err != nil {
+		return fmt.Errorf("%w: %w", errInvalidSelector, err)
+	}
+
+	return nil
+}
+
 func setPolicyApplied(isolation *srev1alpha1.WorkloadIsolation, err error) {
 	condition := metav1.Condition{
 		Type:               srev1alpha1.ConditionPolicyApplied,
@@ -166,6 +207,10 @@ func setPolicyApplied(isolation *srev1alpha1.WorkloadIsolation, err error) {
 		condition.Reason = "PolicyNameTaken"
 	}
 
+	if errors.Is(err, errInvalidSelector) {
+		condition.Reason = "InvalidSelector"
+	}
+
 	meta.SetStatusCondition(&isolation.Status.Conditions, condition)
 }
 
@@ -181,14 +226,22 @@ func setPodsMatched(isolation *srev1alpha1.WorkloadIsolation) {
 	if isolation.Status.PodsA == 0 || isolation.Status.PodsB == 0 {
 		condition.Status = metav1.ConditionFalse
 		condition.Reason = "NoPodsMatched"
-		condition.Message = "At least one selector matches no pods. Check the namespaces and labels for typos."
+		condition.Message = "At least one selector matches no pods. Check for typos, and for pods whose labels were changed."
 	}
 
 	meta.SetStatusCondition(&isolation.Status.Conditions, condition)
 }
 
-func setWarning(isolation *srev1alpha1.WorkloadIsolation, podsA, podsB []corev1.Pod) {
+func setWarning(isolation *srev1alpha1.WorkloadIsolation, podsA, podsB []corev1.Pod, exposed []string) {
 	var warnings []string
+
+	if len(podsA) == 0 || len(podsB) == 0 {
+		warnings = append(warnings, "At least one side matches no pods, so nothing is cut off yet.")
+	}
+
+	if len(exposed) > 0 {
+		warnings = append(warnings, exposureWarning(exposed))
+	}
 
 	if count := countHostNetwork(podsA) + countHostNetwork(podsB); count > 0 {
 		warnings = append(warnings, fmt.Sprintf(

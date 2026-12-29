@@ -112,7 +112,7 @@ SRE ── kubectl ──> API server ──> refuses unsafe requests (validatio
 
 ## How isolation was verified
 
-`demo/verify-isolation.sh` sends real HTTP requests between pods, on the same node and across nodes. It
+`demo/verify-isolation.sh` sends real HTTP and UDP requests between pods, on the same node and across nodes. It
 checks that:
 
 1. everything is connected before isolation;
@@ -121,7 +121,8 @@ checks that:
 4. with two overlapping isolations, removing one keeps the block;
 5. the block holds, and can be removed, while the tool is down;
 6. a pod on the node's network is not isolated, and `status` says so;
-7. protected namespaces are refused.
+7. a NodePort gets around isolation, and `status` names it;
+8. protected namespaces are refused.
 
 `demo/verify-hardening.sh` hardens healthy apps, then breaks one on purpose and checks that its old pods
 keep serving and the next app is not touched. It then undoes both runs and checks that every pod template is
@@ -142,8 +143,8 @@ survive restarts, and `status` shows the outcome. It also limits what an SRE nee
 **controller-runtime.** It provides the watch, retry and leader election code. The project started from
 Kubebuilder's scaffold, without the webhooks, certificates and metrics it does not use.
 
-**Refuse or warn.** A request that is wrong by itself is refused: empty selectors, identical sides,
-protected namespaces. Anything that depends on the cluster right now is a warning in `status`, because it
+**Refuse or warn.** A request that is wrong by itself is refused: empty selectors, unknown operators, identical
+sides, protected namespaces. A label the API server cannot check is reported as `POLICY APPLIED: False`. Anything that depends on the cluster right now is a warning in `status`, because it
 can change a minute later and should not stop an SRE containing an incident.
 
 **Never touched.** `kube-system`, `kube-public`, `kube-node-lease` and the tool's own namespace. Add more in
@@ -205,13 +206,21 @@ as healthy until the moment it crashes.
   seconds after isolation, although its documentation says it covers them. We did not find the cause.
   `status` warns about it. Restarting the affected pods closes the connections, but can destroy evidence, so
   the tool leaves that to the SRE.
+- **NodePort, LoadBalancer and `hostPort` get around it.** Traffic sent to a node's address arrives with a
+  node's address as its source, so the policy cannot match it to the other workload. Denying node addresses would
+  also block unrelated traffic. `status` names each Service and pod that is exposed this way; remove the exposure
+  to finish the containment. A proxy that both sides can reach, such as an ingress, has the same effect and is not
+  detected.
+- **Isolation follows labels.** Anyone who can edit a workload's pod labels can move it out of isolation. `status`
+  warns when a side matches no pods, but not when it only loses some.
 - Pods that use the node's network cannot be isolated. `status` counts them.
 - If another `Admin` policy also has priority 0, Kubernetes does not define which one wins.
-- The policy covers all protocols, but only HTTP over TCP was tested.
+- The policy covers all protocols, but only HTTP over TCP and UDP were tested.
 - Each side is one namespace. Isolating more takes one request per pair.
 - Delete isolations before uninstalling the tool, as `make clean` does. If the CRDs are deleted while an
   isolation is active, its policy stays and keeps blocking traffic, because Kubernetes cannot clean up after an
   owner whose type is gone. Reinstalling the CRDs lets it finish.
+- `kubectl delete --cascade=orphan` leaves the policy behind. Delete the `ClusterNetworkPolicy` by hand.
 - `status` says the policy exists, not that traffic is blocked. Without an enforcer nothing is blocked.
 
 **Hardening**
@@ -227,7 +236,8 @@ as healthy until the moment it crashes.
 
 ## With more time
 
-Find out why open connections survive and compare with Calico and Cilium; test UDP; add alerting
+Find out why open connections survive and compare with Calico and Cilium, including for
+NodePorts; add alerting
 rules and default resources based on measured usage.
 
 ## Time and feedback on the brief
