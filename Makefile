@@ -14,7 +14,7 @@ help: ## Show the available targets
 
 .PHONY: cluster
 cluster: ## Create the kind demo cluster with sample apps
-	./demo/setup.sh
+	CLUSTER=$(CLUSTER) ./demo/setup.sh
 
 .PHONY: generate
 generate: ## Regenerate deepcopy code, CRDs and RBAC from the Go types
@@ -29,6 +29,11 @@ build: generate ## Build the binary
 test: generate ## Run the automated tests
 	KUBEBUILDER_ASSETS="$$($(ENVTEST) use 1.36 --bin-dir $(CURDIR)/bin -p path)" go test ./...
 
+.PHONY: verify
+verify: ## Prove both features on the demo cluster with real traffic and rollouts
+	CLUSTER=$(CLUSTER) ./demo/verify-isolation.sh
+	CLUSTER=$(CLUSTER) ./demo/verify-hardening.sh
+
 .PHONY: lint
 lint: ## Run the linters
 	$(GOLANGCI_LINT) run
@@ -41,6 +46,15 @@ deploy: generate ## Build the image and deploy it to the demo cluster
 	$(KUBECTL) -n tyk-sre-tool-system rollout restart deploy/tyk-sre-tool-controller-manager
 	$(KUBECTL) -n tyk-sre-tool-system rollout status deploy/tyk-sre-tool-controller-manager --timeout=90s
 
-.PHONY: undeploy
-undeploy: ## Remove the tool; this also deletes its CRDs and every object of those kinds
+.PHONY: clean
+clean: ## Remove the tool, its requests and the sample apps, but keep the cluster
+	@# Requests go first: once their CRDs are gone, Kubernetes no longer cleans up the policies they own.
+	@if $(KUBECTL) get crd workloadisolations.sre.tyk.io workloadhardenings.sre.tyk.io >/dev/null 2>&1; then \
+		$(KUBECTL) delete workloadisolations,workloadhardenings --all --cascade=foreground --timeout=60s; fi
 	$(KUBECTL) delete -k config --ignore-not-found
+	$(KUBECTL) delete -f demo/isolation-policy.yaml -f demo/sample-apps.yaml --ignore-not-found
+	$(KUBECTL) delete namespace verify-good verify-bad --ignore-not-found
+
+.PHONY: destroy
+destroy: ## Delete the whole demo cluster
+	kind delete cluster --name $(CLUSTER)

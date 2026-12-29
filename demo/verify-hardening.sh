@@ -1,12 +1,23 @@
 #!/usr/bin/env bash
 # Proves that hardening keeps healthy apps running, and stops before a bad change spreads.
 # Works in its own namespaces. Needs `make cluster deploy` first. Takes about two minutes.
+if [ "${BASH_SOURCE[0]:-}" != "$0" ]; then
+  echo "Run this script directly, not with 'source': it could not clean up after itself."
+  return 1
+fi
+
 set -euo pipefail
 cd "$(dirname "$0")"
 
-k() { kubectl --context kind-tyk-sre "$@"; }
+k() { kubectl --context "kind-${CLUSTER:-tyk-sre}" "$@"; }
 failures=0
-trap 'k delete workloadhardening verify-good verify-bad --ignore-not-found >/dev/null; k delete ns verify-good verify-bad --ignore-not-found --wait=false >/dev/null' EXIT
+cleanup() { # true to wait until everything is gone
+  k delete workloadhardening verify-good verify-bad --ignore-not-found >/dev/null
+  k delete ns verify-good verify-bad --ignore-not-found --wait="$1" >/dev/null
+}
+trap 'cleanup false' EXIT
+# An interrupted earlier run may have left its broken app behind.
+cleanup true
 
 step() { printf '\n%s\n' "$1"; }
 check() { # description command...

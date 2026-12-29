@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-CLUSTER=tyk-sre
+CLUSTER="${CLUSTER:-tyk-sre}"
 CTX="kind-${CLUSTER}"
 # Pinned so the demo behaves the same every time.
 POLICY_API_VERSION=v0.3.1
@@ -14,7 +14,7 @@ ENFORCER_COMMIT=a666eff73bb31b6957c18595f00670d38694394e
 
 if ! kind get clusters 2>/dev/null | grep -qx "$CLUSTER"; then
   previous="$(kubectl config current-context 2>/dev/null || true)"
-  kind create cluster --config kind.yaml --wait 120s
+  kind create cluster --name "$CLUSTER" --config kind.yaml --wait 120s
   if [ -n "$previous" ]; then kubectl config use-context "$previous"; fi
 fi
 

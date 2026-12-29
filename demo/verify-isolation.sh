@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
 # Proves with real traffic that isolation blocks, spares bystanders, and undoes cleanly.
 # Needs `make cluster deploy` first. Takes about a minute.
+if [ "${BASH_SOURCE[0]:-}" != "$0" ]; then
+  echo "Run this script directly, not with 'source': it could not clean up after itself."
+  return 1
+fi
+
 set -euo pipefail
 cd "$(dirname "$0")"
 
-k() { kubectl --context kind-tyk-sre "$@"; }
+k() { kubectl --context "kind-${CLUSTER:-tyk-sre}" "$@"; }
 TOOL=deploy/tyk-sre-tool-controller-manager
 failures=0
 

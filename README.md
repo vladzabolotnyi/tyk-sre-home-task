@@ -1,0 +1,193 @@
+# tyk-sre-tool
+
+A Kubernetes controller that gives SREs two on-demand actions:
+
+| Create a | To |
+|---|---|
+| `WorkloadIsolation` | Stop two workloads exchanging traffic. Delete it to reconnect them. |
+| `WorkloadHardening` | Find workloads without resource limits or a hardened `securityContext`, preview the fix, then apply it. |
+
+## Try it
+
+You need Docker, [kind](https://kind.sigs.k8s.io/), kubectl and Go 1.27.
+
+```sh
+make cluster   # kind cluster, network policy enforcer, sample apps
+make deploy    # build the image and deploy the tool
+make verify    # prove both features on that cluster (about 2 minutes)
+make test      # automated tests; downloads a local API server, needs no cluster
+```
+
+Everything uses the `kind-tyk-sre` context and leaves your current one alone.
+
+To clean up:
+
+```sh
+make clean     # remove the tool, its requests and the sample apps, but keep the cluster
+make destroy   # delete the whole cluster
+```
+
+After `make clean`, start again with `make cluster deploy`.
+
+### Isolate two workloads
+
+```sh
+alias k='kubectl --context kind-tyk-sre'
+
+k apply -f demo/isolation.yaml     # on
+k get workloadisolation
+k delete -f demo/isolation.yaml    # off
+```
+
+```
+NAME              POLICY APPLIED   PODS A   PODS B   WARNING   AGE
+contain-gateway   True             2        2        False     3s
+```
+
+### Harden workloads
+
+```sh
+k apply -f demo/hardening.yaml                      # preview only, changes nothing
+k get workloadhardening harden-tenants -o yaml      # what would change, and what needs a person
+
+k patch workloadhardening harden-tenants --type merge -p '{"spec":{"mode":"Apply"}}'
+k get workloadhardening -w
+```
+
+Applying restarts the workloads it changes.
+
+## How it works
+
+```
+SRE ── kubectl ──> API server ──> refuses unsafe requests (validation, admission policy)
+                      │
+                      ▼
+                 this controller
+                  │           │
+   ClusterNetworkPolicy     patched pod template
+                  │           │
+   enforcer on each node    Kubernetes replaces the pods
+   blocks the traffic
+```
+
+- **Isolation.** The controller creates one `ClusterNetworkPolicy` per request, denying traffic to and
+  from workload B on workload A's pods. The policy selects labels, so new pods are covered without us.
+  It has an owner reference, so Kubernetes removes it with the request, even if this tool is down. If
+  someone edits or deletes the policy, the controller restores it.
+- **Hardening.** One function, `hardening.Harden`, decides every change, and both preview and apply use
+  it. Apply patches one workload, waits until it is healthy and stays so for 20 seconds, then moves on.
+  It stops at the first failure and gives the undo command. Progress is saved in `status` before each
+  patch, so a restart resumes the run.
+
+## How isolation was verified
+
+`demo/verify-isolation.sh` sends real HTTP requests between pods, on the same node and across nodes. It
+checks that:
+
+1. everything is connected before isolation;
+2. isolation blocks both directions, and other traffic keeps working;
+3. replacement pods are blocked too;
+4. with two overlapping isolations, removing one keeps the block;
+5. the block holds, and can be removed, while the tool is down;
+6. a pod on the node's network is not isolated, and `status` says so;
+7. protected namespaces are refused.
+
+`demo/verify-hardening.sh` hardens healthy apps, then breaks one on purpose and checks that its old pods
+keep serving, the next app is not touched, and the undo command works.
+
+## Decisions
+
+**`ClusterNetworkPolicy`, not `NetworkPolicy`.** `NetworkPolicy` can only allow. It cannot override a
+policy that already allows A to B, and "allow everything except B" could open traffic that another policy
+restricts. `ClusterNetworkPolicy` can deny, is evaluated first, and leaves other traffic to the existing
+policies. The costs: it is a beta API, and kind's default network does not enforce it, so the demo installs
+[kube-network-policies](https://github.com/kubernetes-sigs/kube-network-policies).
+
+**Custom resources and a controller, not an HTTP API.** Kubernetes RBAC controls who can use it, requests
+survive restarts, and `status` shows the outcome. It also limits what an SRE needs: creating a
+`ClusterNetworkPolicy` directly means being able to block or allow anything in the cluster.
+
+**controller-runtime.** It provides the watch, retry and leader election code. The project started from
+Kubebuilder's scaffold, without the webhooks, certificates and metrics it does not use.
+
+**Refuse or warn.** A request that is wrong by itself is refused: empty selectors, identical sides,
+protected namespaces. Anything that depends on the cluster right now is a warning in `status`, because it
+can change a minute later and should not stop an SRE containing an incident.
+
+**Never touched.** `kube-system`, `kube-public`, `kube-node-lease` and the tool's own namespace. Add more in
+`config/admission/protected_namespaces.yaml`.
+
+**What counts as hardened.** Only missing settings are added; explicit ones are never overridden.
+
+| Setting | What the tool does |
+|---|---|
+| `allowPrivilegeEscalation: false`, `seccompProfile: RuntimeDefault` | Adds it |
+| `runAsNonRoot: true`, drop all capabilities | Adds it only if a non-root user is already declared. Otherwise the app may run as root and fail to start, so it is reported. |
+| `readOnlyRootFilesystem`, privileged containers, other explicit choices | Reports it |
+
+**Default resources.** Requests of `100m` CPU and `128Mi`, limits of `500m` and `512Mi`, all overridable in
+the request. These are starting points, not measurements, which is why preview comes first. If a container
+has a limit but no request it is left alone, because Kubernetes already uses the limit as the request.
+
+**Workload types.** Deployments, StatefulSets and DaemonSets are patched, because they replace their pods
+after a change. CronJobs, Jobs, standalone ReplicaSets and Pods, and anything managed by another controller
+are only reported, with the reason.
+
+## Tests
+
+`make test` runs unit tests for the hardening rules, and runs the controllers against a real API server
+([envtest](https://book.kubebuilder.io/reference/envtest.html)). `envtest` runs no pods and does not clean up
+owned objects, so the scripts above cover traffic, rollouts and policy removal.
+
+**The tricky case we chose:** `TestReconcileDoesNotRestorePolicyDuringDeletion`. While an isolation is being
+deleted, its policy can disappear first. A controller that simply repairs missing policies would recreate it
+and block the traffic again, just as someone is trying to turn isolation off.
+
+A close second is `TestApplyDoesNotTrustAppThatCrashesAfterStarting`: an app without a readiness probe counts
+as healthy until the moment it crashes.
+
+## Known limitations
+
+**Isolation**
+
+- **Connections that are already open are not cut.** With this enforcer they were still exchanging data 76
+  seconds after isolation, although its documentation says it covers them. We did not find the cause.
+  `status` warns about it. Restarting the affected pods closes the connections, but can destroy evidence, so
+  the tool leaves that to the SRE.
+- Pods that use the node's network cannot be isolated. `status` counts them.
+- If another `Admin` policy also has priority 0, Kubernetes does not define which one wins.
+- The policy covers all protocols, but only HTTP over TCP was tested.
+- Each side is one namespace. Isolating more takes one request per pair.
+- Delete isolations before uninstalling the tool, as `make clean` does. If the CRDs are deleted while an
+  isolation is active, its policy stays and keeps blocking traffic, because Kubernetes cannot clean up after an
+  owner whose type is gone. Reinstalling the CRDs lets it finish.
+- `status` says the policy exists, not that traffic is blocked. Without an enforcer nothing is blocked.
+
+**Hardening**
+
+- A failed StatefulSet rollout leaves one pod down until someone undoes the change *and* deletes the broken
+  pod. With a single replica, the app is down.
+- Helm or GitOps may revert the change later. The fix belongs in their source too.
+- A namespace's `LimitRange` or `ResourceQuota` is not checked beforehand. If it blocks new pods, the rollout
+  fails and the run stops.
+- One request covers at most 500 workloads.
+
+## With more time
+
+**Undo for hardening.** Before patching, save the original value of each changed field in an annotation on
+the workload. An `Undo` mode would restore only the fields that still have our value, one workload at a time
+through the same health checks. `kubectl rollout undo` is not enough, because it also reverts anything else
+that changed since.
+
+**Then:** find out why open connections survive and compare with Calico and Cilium; test UDP; run the scripts
+in CI; add metrics for active isolations and failed runs, a Helm chart, and default resources based on
+measured usage.
+
+## Time and feedback on the brief
+
+About 4 hours for the core.
+
+- "Any network traffic" does not say whether connections that are already open must be cut. For containing a
+  compromise that matters, and it depends on the cluster's network plugin.
+- The brief asks for kind without mentioning that its default network supports only `NetworkPolicy`, which
+  cannot express a deny.
