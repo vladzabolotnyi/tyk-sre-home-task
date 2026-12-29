@@ -6,15 +6,25 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
-// ConditionPreviewed reports whether status shows a complete preview.
-const ConditionPreviewed = "Previewed"
+const (
+	// ConditionPreviewed reports whether status shows a complete preview.
+	ConditionPreviewed = "Previewed"
+
+	// ConditionApplied is true once every change was applied and stayed healthy.
+	ConditionApplied = "Applied"
+)
 
 // HardeningMode says whether a WorkloadHardening only reports or also changes workloads.
-// +kubebuilder:validation:Enum=Preview
+// +kubebuilder:validation:Enum=Preview;Apply
 type HardeningMode string
 
-// ModePreview calculates the changes and reports them without making any.
-const ModePreview HardeningMode = "Preview"
+const (
+	// ModePreview calculates the changes and reports them without making any.
+	ModePreview HardeningMode = "Preview"
+
+	// ModeApply makes the changes once, one workload at a time.
+	ModeApply HardeningMode = "Apply"
+)
 
 // HardeningAction says what the tool would do with a workload.
 type HardeningAction string
@@ -27,8 +37,29 @@ const (
 	ActionReport HardeningAction = "Report"
 )
 
+// RolloutResult says how far applying the changes to one workload got.
+type RolloutResult string
+
+const (
+	// ResultPending means the workload is waiting for its turn.
+	ResultPending RolloutResult = "Pending"
+
+	// ResultRollingOut means the workload is being changed and watched.
+	ResultRollingOut RolloutResult = "RollingOut"
+
+	// ResultHealthy means the workload was changed and stayed healthy.
+	ResultHealthy RolloutResult = "Healthy"
+
+	// ResultFailed means the workload did not become healthy after the change.
+	ResultFailed RolloutResult = "Failed"
+
+	// ResultSkipped means the workload was not changed, for the given reason.
+	ResultSkipped RolloutResult = "Skipped"
+)
+
 // WorkloadHardeningSpec says which workloads to harden and with what defaults.
-// +kubebuilder:validation:XValidation:rule="self.namespaces == oldSelf.namespaces && has(self.selector) == has(oldSelf.selector) && (!has(self.selector) || self.selector == oldSelf.selector) && self.defaults == oldSelf.defaults",message="only mode can change: create a new WorkloadHardening instead"
+// +kubebuilder:validation:XValidation:rule="self.namespaces == oldSelf.namespaces && has(self.selector) == has(oldSelf.selector) && (!has(self.selector) || self.selector == oldSelf.selector) && self.defaults == oldSelf.defaults && self.rolloutTimeoutSeconds == oldSelf.rolloutTimeoutSeconds",message="only mode can change: create a new WorkloadHardening instead"
+// +kubebuilder:validation:XValidation:rule="oldSelf.mode != 'Apply' || self.mode == 'Apply'",message="mode cannot go back from Apply to Preview"
 type WorkloadHardeningSpec struct {
 	// +required
 	// +listType=set
@@ -49,6 +80,13 @@ type WorkloadHardeningSpec struct {
 	// +optional
 	// +kubebuilder:default={}
 	Defaults ResourceDefaults `json:"defaults,omitzero"`
+
+	// RolloutTimeoutSeconds is how long one workload may take to become healthy before the run stops.
+	// +optional
+	// +kubebuilder:default=300
+	// +kubebuilder:validation:Minimum=10
+	// +kubebuilder:validation:Maximum=3600
+	RolloutTimeoutSeconds int32 `json:"rolloutTimeoutSeconds,omitempty"`
 }
 
 // ResourceDefaults are the values given to containers that set none of their own.
@@ -104,7 +142,7 @@ type WorkloadReport struct {
 	Name      string          `json:"name"`
 	Action    HardeningAction `json:"action"`
 
-	// Reason says why the tool will not change this workload.
+	// Reason explains why the workload is only reported, was skipped or failed.
 	// +optional
 	Reason string `json:"reason,omitempty"`
 
@@ -117,12 +155,25 @@ type WorkloadReport struct {
 	// +optional
 	// +listType=atomic
 	Findings []string `json:"findings,omitempty"`
+
+	// Result is only set when mode is Apply.
+	// +optional
+	Result RolloutResult `json:"result,omitempty"`
+
+	// StartedAt is when the tool began to change this workload.
+	// +optional
+	StartedAt *metav1.Time `json:"startedAt,omitempty"`
+
+	// HealthySince is when the changed workload was first seen healthy without interruption.
+	// +optional
+	HealthySince *metav1.Time `json:"healthySince,omitempty"`
 }
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:scope=Cluster
 // +kubebuilder:printcolumn:name="Mode",type=string,JSONPath=`.spec.mode`
+// +kubebuilder:printcolumn:name="Applied",type=string,JSONPath=`.status.conditions[?(@.type=="Applied")].reason`
 // +kubebuilder:printcolumn:name="To Patch",type=integer,JSONPath=`.status.toPatch`
 // +kubebuilder:printcolumn:name="To Report",type=integer,JSONPath=`.status.toReport`
 // +kubebuilder:printcolumn:name="Compliant",type=integer,JSONPath=`.status.compliant`

@@ -2,6 +2,7 @@ package controller
 
 import (
 	"testing"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
@@ -154,7 +155,7 @@ func preview(t *testing.T, spec *srev1alpha1.WorkloadHardeningSpec) *srev1alpha1
 	request := newHardening(spec)
 	must(t, testClient.Create(t.Context(), request))
 
-	reconciler := &WorkloadHardeningReconciler{Client: testClient, Live: testClient}
+	reconciler := &WorkloadHardeningReconciler{Client: testClient, Live: testClient, Now: time.Now}
 	_, err := reconciler.Reconcile(t.Context(), ctrl.Request{Name: request.Name})
 	must(t, err)
 	must(t, testClient.Get(t.Context(), client.ObjectKeyFromObject(request), request))

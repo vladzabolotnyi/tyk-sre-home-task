@@ -27,20 +27,23 @@ const (
 	maxReportedWorkloads = 500
 )
 
-// WorkloadHardeningReconciler reports which workloads lack resource limits or security settings.
+// WorkloadHardeningReconciler finds and fills in missing resource limits and security settings.
 type WorkloadHardeningReconciler struct {
 	client.Client
 
 	// Live reads workloads directly from the API server, so no copy of them is kept in memory.
 	Live client.Reader
+
+	Now func() time.Time
 }
 
 // +kubebuilder:rbac:groups=sre.tyk.io,resources=workloadhardenings,verbs=get;list;watch
 // +kubebuilder:rbac:groups=sre.tyk.io,resources=workloadhardenings/status,verbs=update
 // +kubebuilder:rbac:groups=apps,resources=deployments;statefulsets;daemonsets;replicasets,verbs=list
+// +kubebuilder:rbac:groups=apps,resources=deployments;statefulsets;daemonsets,verbs=get;patch
 // +kubebuilder:rbac:groups=batch,resources=cronjobs;jobs,verbs=list
 
-// Reconcile refreshes the preview of one WorkloadHardening and changes no workload.
+// Reconcile refreshes a preview, or takes the next small step of applying one.
 func (r *WorkloadHardeningReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	var request srev1alpha1.WorkloadHardening
 	if err := r.Get(ctx, req.NamespacedName, &request); err != nil {
@@ -49,6 +52,10 @@ func (r *WorkloadHardeningReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		}
 
 		return ctrl.Result{}, fmt.Errorf("get WorkloadHardening: %w", err)
+	}
+
+	if request.Spec.Mode == srev1alpha1.ModeApply {
+		return r.apply(ctx, &request)
 	}
 
 	before := request.Status.DeepCopy()

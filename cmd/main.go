@@ -78,7 +78,9 @@ func run(ctx context.Context, probeAddr string, leaderElect bool) error {
 		return fmt.Errorf("set up WorkloadIsolation controller: %w", err)
 	}
 
-	hardening := &controller.WorkloadHardeningReconciler{Client: mgr.GetClient(), Live: mgr.GetAPIReader()}
+	hardening := &controller.WorkloadHardeningReconciler{
+		Client: mgr.GetClient(), Live: mgr.GetAPIReader(), Now: time.Now,
+	}
 	if err = hardening.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("set up WorkloadHardening controller: %w", err)
 	}

@@ -18,6 +18,9 @@ spec:
     - jsonPath: .spec.mode
       name: Mode
       type: string
+    - jsonPath: .status.conditions[?(@.type=="Applied")].reason
+      name: Applied
+      type: string
     - jsonPath: .status.toPatch
       name: To Patch
       type: integer
@@ -104,6 +107,7 @@ spec:
                   or also changes workloads.
                 enum:
                 - Preview
+                - Apply
                 type: string
               namespaces:
                 items:
@@ -114,6 +118,14 @@ spec:
                 minItems: 1
                 type: array
                 x-kubernetes-list-type: set
+              rolloutTimeoutSeconds:
+                default: 300
+                description: RolloutTimeoutSeconds is how long one workload may take
+                  to become healthy before the run stops.
+                format: int32
+                maximum: 3600
+                minimum: 10
+                type: integer
               selector:
                 description: Selector narrows the workloads by their pod labels, and
                   covers all of them when left out.
@@ -168,7 +180,10 @@ spec:
             - message: 'only mode can change: create a new WorkloadHardening instead'
               rule: self.namespaces == oldSelf.namespaces && has(self.selector) ==
                 has(oldSelf.selector) && (!has(self.selector) || self.selector ==
-                oldSelf.selector) && self.defaults == oldSelf.defaults
+                oldSelf.selector) && self.defaults == oldSelf.defaults && self.rolloutTimeoutSeconds
+                == oldSelf.rolloutTimeoutSeconds
+            - message: mode cannot go back from Apply to Preview
+              rule: oldSelf.mode != 'Apply' || self.mode == 'Apply'
           status:
             description: WorkloadHardeningStatus is what the controller last observed.
             properties:
@@ -267,6 +282,11 @@ spec:
                         type: string
                       type: array
                       x-kubernetes-list-type: atomic
+                    healthySince:
+                      description: HealthySince is when the changed workload was first
+                        seen healthy without interruption.
+                      format: date-time
+                      type: string
                     kind:
                       type: string
                     name:
@@ -274,7 +294,16 @@ spec:
                     namespace:
                       type: string
                     reason:
-                      description: Reason says why the tool will not change this workload.
+                      description: Reason explains why the workload is only reported,
+                        was skipped or failed.
+                      type: string
+                    result:
+                      description: Result is only set when mode is Apply.
+                      type: string
+                    startedAt:
+                      description: StartedAt is when the tool began to change this
+                        workload.
+                      format: date-time
                       type: string
                   required:
                   - action

@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# Proves that hardening keeps healthy apps running, and stops before a bad change spreads.
+# Works in its own namespaces. Needs `make cluster deploy` first. Takes about two minutes.
+set -euo pipefail
+cd "$(dirname "$0")"
+
+k() { kubectl --context kind-tyk-sre "$@"; }
+failures=0
+trap 'k delete workloadhardening verify-good verify-bad --ignore-not-found >/dev/null; k delete ns verify-good verify-bad --ignore-not-found --wait=false >/dev/null' EXIT
+
+step() { printf '\n%s\n' "$1"; }
+check() { # description command...
+  local what=$1; shift
+  if "$@"; then echo "  PASS  $what"; else echo "  FAIL  $what"; failures=$((failures + 1)); fi
+}
+
+app() { # kind name namespace securityContext
+  cat <<YAML
+apiVersion: apps/v1
+kind: $1
+metadata: {name: $2, namespace: $3}
+spec:
+  replicas: 2
+  selector: {matchLabels: {app: $2}}
+  $([ "$1" = StatefulSet ] && echo "serviceName: $2")
+  template:
+    metadata: {labels: {app: $2}}
+    spec:
+      securityContext: $4
+      containers:
+        - name: app
+          image: registry.k8s.io/e2e-test-images/agnhost:2.53
+          args: ["netexec", "--http-port=8080"]
+          readinessProbe: {httpGet: {path: /healthz, port: 8080}, periodSeconds: 1}
+---
+YAML
+}
+request() { # name extra-spec
+  cat <<YAML
+apiVersion: sre.tyk.io/v1alpha1
+kind: WorkloadHardening
+metadata: {name: $1}
+spec: {mode: Apply, namespaces: [$1], $2}
+YAML
+}
+field() { k -n "$1" get "$2" -o jsonpath="$3"; }
+result() { k get workloadhardening "$1" -o jsonpath="{.status.workloads[?(@.name==\"$2\")].result}"; }
+outcome() { k get workloadhardening "$1" -o jsonpath='{.status.conditions[?(@.type=="Applied")].reason}'; }
+finished() { for _ in $(seq 60); do case "$(outcome "$1")" in Completed | RolloutFailed) return 0 ;; esac; sleep 2; done; return 1; }
+
+for ns in verify-good verify-bad; do k create ns "$ns" --dry-run=client -o yaml | k apply -f - >/dev/null; done
+{
+  app Deployment runs-as-root verify-good '{}'
+  app StatefulSet runs-as-user verify-good '{runAsUser: 1000}'
+  app Deployment a-too-hungry verify-bad '{}'
+  app Deployment b-next verify-bad '{}'
+} | k apply -f - >/dev/null
+for w in good/deploy/runs-as-root good/sts/runs-as-user bad/deploy/a-too-hungry bad/deploy/b-next; do
+  k -n "verify-${w%%/*}" rollout status "${w#*/}" --timeout=90s >/dev/null
+done
+before=$(field verify-bad deploy/b-next '{.metadata.generation}')
+
+# Both runs work side by side. The bad one gives apps far too little memory to start.
+request verify-good "" | k apply -f - >/dev/null
+request verify-bad 'rolloutTimeoutSeconds: 30, defaults: {memoryRequest: 4Mi, memoryLimit: 6Mi}' | k apply -f - >/dev/null
+finished verify-bad || true
+finished verify-good || true
+
+step "1. Healthy apps are hardened and keep running"
+check "run completed" [ "$(outcome verify-good)" = Completed ]
+for name in runs-as-root runs-as-user; do check "$name is $(result verify-good "$name")" [ "$(result verify-good "$name")" = Healthy ]; done
+user='{.spec.template.spec.containers[0].securityContext.runAsNonRoot}'
+check "the app with a non-root user got runAsNonRoot" [ "$(field verify-good sts/runs-as-user "$user")" = true ]
+check "the app that may need root did not" [ -z "$(field verify-good deploy/runs-as-root "$user")" ]
+
+step "2. A change that breaks an app stops the run"
+check "run stopped" [ "$(outcome verify-bad)" = RolloutFailed ]
+check "a-too-hungry is $(result verify-bad a-too-hungry)" [ "$(result verify-bad a-too-hungry)" = Failed ]
+check "the next app was left alone" [ "$(field verify-bad deploy/b-next '{.metadata.generation}')" = "$before" ]
+check "both old pods of the broken app still serve" [ "$(field verify-bad deploy/a-too-hungry '{.status.availableReplicas}')" = 2 ]
+echo "  status says: $(k get workloadhardening verify-bad -o jsonpath='{.status.conditions[?(@.type=="Applied")].message}')"
+
+step "3. The suggested undo command works"
+k -n verify-bad rollout undo deployment/a-too-hungry >/dev/null
+check "app recovered" k -n verify-bad rollout status deploy/a-too-hungry --timeout=60s
+
+echo
+if [ "$failures" -gt 0 ]; then echo "$failures check(s) failed"; exit 1; fi
+echo "All checks passed"

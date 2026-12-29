@@ -17,8 +17,15 @@ rules:
   resources:
   - daemonsets
   - deployments
-  - replicasets
   - statefulsets
+  verbs:
+  - get
+  - list
+  - patch
+- apiGroups:
+  - apps
+  resources:
+  - replicasets
   verbs:
   - list
 - apiGroups:
