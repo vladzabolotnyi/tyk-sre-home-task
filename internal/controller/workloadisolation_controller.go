@@ -143,9 +143,7 @@ func (r *WorkloadIsolationReconciler) activePods(
 		return nil, fmt.Errorf("list pods in %q: %w", workload.Namespace, err)
 	}
 
-	return slices.DeleteFunc(pods.Items, func(pod corev1.Pod) bool {
-		return pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed
-	}), nil
+	return slices.DeleteFunc(pods.Items, func(pod corev1.Pod) bool { return isFinished(&pod) }), nil
 }
 
 func setPolicyApplied(isolation *srev1alpha1.WorkloadIsolation, err error) {

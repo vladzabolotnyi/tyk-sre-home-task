@@ -17,4 +17,12 @@ resources:
   kind: WorkloadIsolation
   path: github.com/vladzabolotnyi/tyk-sre-home-task/api/v1alpha1
   version: v1alpha1
+- api:
+    crdVersion: v1
+  controller: true
+  domain: tyk.io
+  group: sre
+  kind: WorkloadHardening
+  path: github.com/vladzabolotnyi/tyk-sre-home-task/api/v1alpha1
+  version: v1alpha1
 version: "3"

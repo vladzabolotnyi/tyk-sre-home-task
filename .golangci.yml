@@ -103,7 +103,7 @@ linters:
       - path: _test\.go
         linters:
           - revive
-        text: "add-constant:"
+        text: "add-constant:|cognitive-complexity:"
 
   settings:
     # Without rules depguard allows only the standard library. These are the
@@ -117,6 +117,13 @@ linters:
             - github.com/vladzabolotnyi/tyk-sre-home-task
             - k8s.io
             - sigs.k8s.io
+
+    # Kubernetes itself only offers a parsed selector as an interface.
+    ireturn:
+      allow:
+        - error
+        - stdlib
+        - k8s\.io/apimachinery/pkg/labels\.Selector
 
     usestdlibvars:
       # Suggest the use of http.MethodXX.

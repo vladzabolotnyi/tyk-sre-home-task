@@ -247,28 +247,31 @@ func TestReconcileWarnsAboutPodsOnBothSides(t *testing.T) {
 
 func TestAPIServerProtectsSystemNamespaces(t *testing.T) {
 	t.Parallel()
-
 	installAdmissionPolicy(t)
 
-	sides := map[string]func(*srev1alpha1.WorkloadIsolationSpec){
-		"a": func(spec *srev1alpha1.WorkloadIsolationSpec) { spec.A.Namespace = "kube-system" },
-		"b": func(spec *srev1alpha1.WorkloadIsolationSpec) { spec.B.Namespace = "kube-system" },
+	isolationA, isolationB := gatewayFromDashboard(), gatewayFromDashboard()
+	isolationA.Spec.A.Namespace = "kube-system"
+	isolationB.Spec.B.Namespace = "kube-system"
+
+	hardening := newHardening(&srev1alpha1.WorkloadHardeningSpec{Namespaces: []string{"tenant-a", "kube-system"}})
+
+	requests := map[string]func() client.Object{
+		"isolation side a": func() client.Object { return isolationA.DeepCopy() },
+		"isolation side b": func() client.Object { return isolationB.DeepCopy() },
+		"hardening":        func() client.Object { return hardening.DeepCopy() },
 	}
 
-	for side, target := range sides {
-		t.Run(side, func(t *testing.T) {
+	for name, request := range requests {
+		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-
-			isolation := gatewayFromDashboard()
-			target(&isolation.Spec)
 
 			// The API server takes a moment to start enforcing a new admission policy.
 			err := wait.PollUntilContextTimeout(t.Context(), 100*time.Millisecond, 20*time.Second, true,
 				func(ctx context.Context) (bool, error) {
-					return apierrors.IsInvalid(testClient.Create(ctx, isolation.DeepCopy(), client.DryRunAll)), nil
+					return apierrors.IsInvalid(testClient.Create(ctx, request(), client.DryRunAll)), nil
 				})
 			if err != nil {
-				t.Errorf("isolating kube-system was not refused: %v", err)
+				t.Errorf("touching kube-system was not refused: %v", err)
 			}
 		})
 	}

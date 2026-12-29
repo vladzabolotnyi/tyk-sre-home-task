@@ -8,8 +8,14 @@ k() { kubectl --context kind-tyk-sre "$@"; }
 TOOL=deploy/tyk-sre-tool-controller-manager
 failures=0
 
+existing=$(k get workloadisolation,clusternetworkpolicy -o name)
+if [ -n "$existing" ]; then
+  printf 'These would affect the results. Delete them first:\n%s\n' "$existing"
+  exit 1
+fi
+
 cleanup() {
-  k delete workloadisolation contain-gateway contain-gateway-2 --ignore-not-found >/dev/null
+  k delete workloadisolation verify-isolation verify-isolation-2 --ignore-not-found >/dev/null
   k -n tenant-a delete pod gateway-host --ignore-not-found --grace-period=0 --force >/dev/null 2>&1
   k -n tyk-sre-tool-system scale "$TOOL" --replicas=1 >/dev/null
 }
@@ -41,13 +47,13 @@ bystanders() {
   expect open "$A" billing.tenant-c
   expect open tenant-c/deploy/billing dashboard.tenant-b
 }
-second() { sed 's/name: contain-gateway/name: contain-gateway-2/' isolation.yaml; }
+isolation() { sed "s/name: contain-gateway/name: $1/" isolation.yaml; }
 
 step "1. Before isolation, everything is connected"
 A_to_B open; B_to_A open; bystanders
 
 step "2. Isolation blocks both directions and nothing else"
-k apply -f isolation.yaml >/dev/null
+isolation verify-isolation | k apply -f - >/dev/null
 A_to_B blocked; B_to_A blocked; bystanders
 
 step "3. Replacement pods are covered"
@@ -56,9 +62,9 @@ k -n tenant-b rollout status deploy/dashboard --timeout=60s >/dev/null
 A_to_B blocked; B_to_A blocked
 
 step "4. With two overlapping isolations, removing one keeps the block"
-second | k apply -f - >/dev/null
-k wait --for=condition=PolicyApplied workloadisolation/contain-gateway-2 --timeout=20s >/dev/null
-k delete workloadisolation contain-gateway >/dev/null
+isolation verify-isolation-2 | k apply -f - >/dev/null
+k wait --for=condition=PolicyApplied workloadisolation/verify-isolation-2 --timeout=20s >/dev/null
+k delete workloadisolation verify-isolation >/dev/null
 sleep 3
 A_to_B blocked; B_to_A blocked
 
@@ -66,7 +72,7 @@ step "5. Isolation holds, and can be turned off, while the tool is down"
 k -n tyk-sre-tool-system scale "$TOOL" --replicas=0 >/dev/null
 k -n tyk-sre-tool-system wait --for=delete pod -l control-plane=controller-manager --timeout=30s >/dev/null
 A_to_B blocked
-k delete workloadisolation contain-gateway-2 >/dev/null
+k delete workloadisolation verify-isolation-2 >/dev/null
 A_to_B open; B_to_A open; bystanders
 k -n tyk-sre-tool-system scale "$TOOL" --replicas=1 >/dev/null
 k -n tyk-sre-tool-system rollout status "$TOOL" --timeout=60s >/dev/null
@@ -75,9 +81,9 @@ step "6. Known gap: a pod on the node's network is not isolated, and the tool sa
 k -n tenant-a run gateway-host --labels=app=gateway --image=registry.k8s.io/e2e-test-images/agnhost:2.53 \
   --overrides='{"spec":{"hostNetwork":true}}' -- netexec --http-port=18080 >/dev/null
 k -n tenant-a wait --for=condition=Ready pod/gateway-host --timeout=30s >/dev/null
-k apply -f isolation.yaml >/dev/null
-if k wait --for=condition=Warning workloadisolation/contain-gateway --timeout=20s >/dev/null; then
-  pass "status warns: $(k get workloadisolation contain-gateway -o jsonpath='{.status.conditions[?(@.type=="Warning")].message}')"
+isolation verify-isolation | k apply -f - >/dev/null
+if k wait --for=condition=Warning workloadisolation/verify-isolation --timeout=20s >/dev/null; then
+  pass "status warns: $(k get workloadisolation verify-isolation -o jsonpath='{.status.conditions[?(@.type=="Warning")].message}')"
 else
   fail "no warning in status"
 fi
@@ -85,7 +91,7 @@ A_to_B blocked
 expect open tenant-a/pod/gateway-host "$(k -n tenant-b get svc dashboard -o jsonpath='{.spec.clusterIP}')"
 
 step "7. Protected namespaces are refused"
-if out=$(sed 's/namespace: tenant-b/namespace: kube-system/; s/contain-gateway/bad/' isolation.yaml | k apply -f - 2>&1); then
+if out=$(isolation bad | sed 's/namespace: tenant-b/namespace: kube-system/' | k apply -f - 2>&1); then
   fail "isolating kube-system was accepted"; k delete workloadisolation bad >/dev/null
 else
   pass "refused: ${out##*: }"

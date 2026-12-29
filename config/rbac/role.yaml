@@ -13,6 +13,22 @@ rules:
   - list
   - watch
 - apiGroups:
+  - apps
+  resources:
+  - daemonsets
+  - deployments
+  - replicasets
+  - statefulsets
+  verbs:
+  - list
+- apiGroups:
+  - batch
+  resources:
+  - cronjobs
+  - jobs
+  verbs:
+  - list
+- apiGroups:
   - policy.networking.k8s.io
   resources:
   - clusternetworkpolicies
@@ -25,6 +41,7 @@ rules:
 - apiGroups:
   - sre.tyk.io
   resources:
+  - workloadhardenings
   - workloadisolations
   verbs:
   - get
@@ -33,6 +50,7 @@ rules:
 - apiGroups:
   - sre.tyk.io
   resources:
+  - workloadhardenings/status
   - workloadisolations/finalizers
   - workloadisolations/status
   verbs:
