@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -12,6 +14,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -56,14 +59,14 @@ func (r *WorkloadIsolationReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	before := isolation.Status.DeepCopy()
 	policyErr := r.ensurePolicy(ctx, &isolation)
 	setPolicyApplied(&isolation, policyErr)
-	countErr := r.countPods(ctx, &isolation)
+	podsErr := r.observePods(ctx, &isolation)
 
 	var statusErr error
 	if !equality.Semantic.DeepEqual(before, &isolation.Status) {
 		statusErr = r.Status().Update(ctx, &isolation)
 	}
 
-	if err := errors.Join(policyErr, countErr, statusErr); err != nil {
+	if err := errors.Join(policyErr, podsErr, statusErr); err != nil {
 		return ctrl.Result{}, fmt.Errorf("reconcile WorkloadIsolation: %w", err)
 	}
 
@@ -110,47 +113,39 @@ func (r *WorkloadIsolationReconciler) ensurePolicy(
 	return nil
 }
 
-func (r *WorkloadIsolationReconciler) countPods(
-	ctx context.Context,
-	isolation *srev1alpha1.WorkloadIsolation,
-) error {
-	podsA, errA := r.countMatching(ctx, &isolation.Spec.A)
-	podsB, errB := r.countMatching(ctx, &isolation.Spec.B)
+func (r *WorkloadIsolationReconciler) observePods(ctx context.Context, isolation *srev1alpha1.WorkloadIsolation) error {
+	podsA, errA := r.activePods(ctx, &isolation.Spec.A)
+	podsB, errB := r.activePods(ctx, &isolation.Spec.B)
 
 	if err := errors.Join(errA, errB); err != nil {
 		return err
 	}
 
-	isolation.Status.PodsA, isolation.Status.PodsB = podsA, podsB
+	isolation.Status.PodsA, isolation.Status.PodsB = int64(len(podsA)), int64(len(podsB))
 	setPodsMatched(isolation)
+	setWarning(isolation, podsA, podsB)
 
 	return nil
 }
 
-func (r *WorkloadIsolationReconciler) countMatching(
+func (r *WorkloadIsolationReconciler) activePods(
 	ctx context.Context, workload *srev1alpha1.WorkloadSelector,
-) (int32, error) {
+) ([]corev1.Pod, error) {
 	selector, err := metav1.LabelSelectorAsSelector(&workload.Selector)
 	if err != nil {
-		return 0, fmt.Errorf("read selector: %w", err)
+		return nil, fmt.Errorf("read selector: %w", err)
 	}
 
 	var pods corev1.PodList
 
 	err = r.List(ctx, &pods, client.InNamespace(workload.Namespace), client.MatchingLabelsSelector{Selector: selector})
 	if err != nil {
-		return 0, fmt.Errorf("list pods in %q: %w", workload.Namespace, err)
+		return nil, fmt.Errorf("list pods in %q: %w", workload.Namespace, err)
 	}
 
-	var active int32
-
-	for _, item := range pods.Items {
-		if phase := item.Status.Phase; phase != corev1.PodSucceeded && phase != corev1.PodFailed {
-			active++
-		}
-	}
-
-	return active, nil
+	return slices.DeleteFunc(pods.Items, func(pod corev1.Pod) bool {
+		return pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed
+	}), nil
 }
 
 func setPolicyApplied(isolation *srev1alpha1.WorkloadIsolation, err error) {
@@ -192,4 +187,63 @@ func setPodsMatched(isolation *srev1alpha1.WorkloadIsolation) {
 	}
 
 	meta.SetStatusCondition(&isolation.Status.Conditions, condition)
+}
+
+func setWarning(isolation *srev1alpha1.WorkloadIsolation, podsA, podsB []corev1.Pod) {
+	var warnings []string
+
+	if count := countHostNetwork(podsA) + countHostNetwork(podsB); count > 0 {
+		warnings = append(warnings, fmt.Sprintf(
+			"%d matched pod(s) use the node's network and are NOT isolated, because network policies do not cover them.",
+			count))
+	}
+
+	if count := countShared(podsA, podsB); count > 0 {
+		warnings = append(warnings, fmt.Sprintf(
+			"%d pod(s) match both sides, so they are also cut off from each other.", count))
+	}
+
+	condition := metav1.Condition{
+		Type:               srev1alpha1.ConditionWarning,
+		Status:             metav1.ConditionFalse,
+		Reason:             "NothingToReport",
+		ObservedGeneration: isolation.Generation,
+	}
+
+	if len(warnings) > 0 {
+		condition.Status = metav1.ConditionTrue
+		condition.Reason = "NeedsAttention"
+		condition.Message = strings.Join(warnings, " ")
+	}
+
+	meta.SetStatusCondition(&isolation.Status.Conditions, condition)
+}
+
+func countHostNetwork(pods []corev1.Pod) int {
+	count := 0
+
+	for i := range pods {
+		if pods[i].Spec.HostNetwork {
+			count++
+		}
+	}
+
+	return count
+}
+
+func countShared(podsA, podsB []corev1.Pod) int {
+	inA := make(map[types.UID]bool, len(podsA))
+	for i := range podsA {
+		inA[podsA[i].UID] = true
+	}
+
+	count := 0
+
+	for i := range podsB {
+		if inA[podsB[i].UID] {
+			count++
+		}
+	}
+
+	return count
 }

@@ -37,10 +37,10 @@ lint: ## Run the linters
 deploy: generate ## Build the image and deploy it to the demo cluster
 	docker build -t $(IMG) .
 	kind load docker-image $(IMG) --name $(CLUSTER)
-	$(KUBECTL) apply -k config/default
+	$(KUBECTL) apply -k config
 	$(KUBECTL) -n tyk-sre-tool-system rollout restart deploy/tyk-sre-tool-controller-manager
 	$(KUBECTL) -n tyk-sre-tool-system rollout status deploy/tyk-sre-tool-controller-manager --timeout=90s
 
 .PHONY: undeploy
 undeploy: ## Remove the tool; this also deletes its CRDs and every object of those kinds
-	$(KUBECTL) delete -k config/default --ignore-not-found
+	$(KUBECTL) delete -k config --ignore-not-found

@@ -1,0 +1,4 @@
+resources:
+  - default
+  # Separate, because `default` adds a namespace and this is cluster-wide.
+  - admission

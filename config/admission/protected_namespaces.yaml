@@ -1,0 +1,33 @@
+# Refuses requests that target namespaces the cluster depends on.
+# To protect more namespaces, add them to the list below.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: tyk-sre-tool-protected-namespaces
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["sre.tyk.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE"]
+        resources: ["workloadisolations"]
+  variables:
+    - name: protected
+      expression: >-
+        ['kube-system', 'kube-public', 'kube-node-lease', 'tyk-sre-tool-system']
+    - name: refused
+      expression: >-
+        [object.spec.a.namespace, object.spec.b.namespace].filter(ns, ns in variables.protected)
+  validations:
+    - expression: size(variables.refused) == 0
+      messageExpression: >-
+        'namespace ' + variables.refused[0] + ' is protected: isolating it could break the cluster'
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: tyk-sre-tool-protected-namespaces
+spec:
+  policyName: tyk-sre-tool-protected-namespaces
+  validationActions: ["Deny"]

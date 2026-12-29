@@ -9,17 +9,21 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/wait"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	policyv1beta1 "sigs.k8s.io/network-policy-api/apis/v1beta1"
+	"sigs.k8s.io/yaml"
 
 	srev1alpha1 "github.com/vladzabolotnyi/tyk-sre-home-task/api/v1alpha1"
 )
@@ -99,6 +103,10 @@ func TestReconcileCreatesOwnedPolicy(t *testing.T) {
 		if !meta.IsStatusConditionTrue(isolation.Status.Conditions, condition) {
 			t.Errorf("condition %s is not true: %+v", condition, isolation.Status.Conditions)
 		}
+	}
+
+	if !meta.IsStatusConditionFalse(isolation.Status.Conditions, srev1alpha1.ConditionWarning) {
+		t.Errorf("unexpected warning: %+v", isolation.Status.Conditions)
 	}
 }
 
@@ -210,12 +218,69 @@ func TestReconcileDoesNotRestorePolicyDuringDeletion(t *testing.T) {
 	}
 }
 
+func TestReconcileWarnsAboutPodsPolicyCannotIsolate(t *testing.T) {
+	t.Parallel()
+
+	isolation := createIsolation(t)
+	createPod(t, isolation.Spec.A.Namespace, "gateway", func(pod *corev1.Pod) { pod.Spec.HostNetwork = true })
+	createPod(t, isolation.Spec.B.Namespace, "dashboard")
+
+	mustReconcile(t, isolation)
+	wantWarning(t, isolation, "1 matched pod(s) use the node's network")
+}
+
+func TestReconcileWarnsAboutPodsOnBothSides(t *testing.T) {
+	t.Parallel()
+
+	isolation := gatewayFromDashboard()
+	isolation.Name = "both-sides"
+	isolation.Spec.A.Namespace = createNamespace(t)
+	isolation.Spec.B.Namespace = isolation.Spec.A.Namespace
+	isolation.Spec.B.Selector.MatchLabels = map[string]string{"tier": "web"}
+	must(t, testClient.Create(t.Context(), isolation))
+
+	createPod(t, isolation.Spec.A.Namespace, "gateway", func(pod *corev1.Pod) { pod.Labels["tier"] = "web" })
+
+	mustReconcile(t, isolation)
+	wantWarning(t, isolation, "1 pod(s) match both sides")
+}
+
+func TestAPIServerProtectsSystemNamespaces(t *testing.T) {
+	t.Parallel()
+
+	installAdmissionPolicy(t)
+
+	sides := map[string]func(*srev1alpha1.WorkloadIsolationSpec){
+		"a": func(spec *srev1alpha1.WorkloadIsolationSpec) { spec.A.Namespace = "kube-system" },
+		"b": func(spec *srev1alpha1.WorkloadIsolationSpec) { spec.B.Namespace = "kube-system" },
+	}
+
+	for side, target := range sides {
+		t.Run(side, func(t *testing.T) {
+			t.Parallel()
+
+			isolation := gatewayFromDashboard()
+			target(&isolation.Spec)
+
+			// The API server takes a moment to start enforcing a new admission policy.
+			err := wait.PollUntilContextTimeout(t.Context(), 100*time.Millisecond, 20*time.Second, true,
+				func(ctx context.Context) (bool, error) {
+					return apierrors.IsInvalid(testClient.Create(ctx, isolation.DeepCopy(), client.DryRunAll)), nil
+				})
+			if err != nil {
+				t.Errorf("isolating kube-system was not refused: %v", err)
+			}
+		})
+	}
+}
+
 func TestAPIServerRejectsUnsafeSpecs(t *testing.T) {
 	t.Parallel()
 
 	tests := map[string]func(*srev1alpha1.WorkloadIsolationSpec){
 		"empty selector":    func(spec *srev1alpha1.WorkloadIsolationSpec) { spec.A.Selector = metav1.LabelSelector{} },
 		"missing namespace": func(spec *srev1alpha1.WorkloadIsolationSpec) { spec.B.Namespace = "" },
+		"identical sides":   func(spec *srev1alpha1.WorkloadIsolationSpec) { spec.B = *spec.A.DeepCopy() },
 	}
 
 	for name, damage := range tests {
@@ -243,6 +308,29 @@ func TestAPIServerRejectsEditingActiveIsolation(t *testing.T) {
 	}
 }
 
+func installAdmissionPolicy(t *testing.T) {
+	t.Helper()
+
+	raw, err := os.ReadFile("../../config/admission/protected_namespaces.yaml")
+	must(t, err)
+
+	for document := range strings.SplitSeq(string(raw), "\n---\n") {
+		object := &unstructured.Unstructured{}
+		must(t, yaml.Unmarshal([]byte(document), object))
+		must(t, testClient.Create(t.Context(), object))
+	}
+}
+
+func wantWarning(t *testing.T, isolation *srev1alpha1.WorkloadIsolation, message string) {
+	t.Helper()
+	mustGet(t, isolation)
+
+	warning := meta.FindStatusCondition(isolation.Status.Conditions, srev1alpha1.ConditionWarning)
+	if warning == nil || warning.Status != metav1.ConditionTrue || !strings.Contains(warning.Message, message) {
+		t.Errorf("warning = %+v, want one containing %q", warning, message)
+	}
+}
+
 func createIsolation(t *testing.T) *srev1alpha1.WorkloadIsolation {
 	t.Helper()
 
@@ -265,15 +353,20 @@ func createNamespace(t *testing.T) string {
 	return namespace.Name
 }
 
-func createPod(t *testing.T, namespace, app string) {
+func createPod(t *testing.T, namespace, app string, changes ...func(*corev1.Pod)) {
 	t.Helper()
 
-	must(t, testClient.Create(t.Context(), &corev1.Pod{
+	pod := &corev1.Pod{
 		Name:      app,
 		Namespace: namespace,
 		Labels:    map[string]string{"app": app},
 		Spec:      corev1.PodSpec{Containers: []corev1.Container{{Name: app, Image: "unused"}}},
-	}))
+	}
+	for _, change := range changes {
+		change(pod)
+	}
+
+	must(t, testClient.Create(t.Context(), pod))
 }
 
 func getPolicy(t *testing.T, name string) *policyv1beta1.ClusterNetworkPolicy {

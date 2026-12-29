@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# Proves with real traffic that isolation blocks, spares bystanders, and undoes cleanly.
+# Needs `make cluster deploy` first. Takes about a minute.
+set -euo pipefail
+cd "$(dirname "$0")"
+
+k() { kubectl --context kind-tyk-sre "$@"; }
+TOOL=deploy/tyk-sre-tool-controller-manager
+failures=0
+
+cleanup() {
+  k delete workloadisolation contain-gateway contain-gateway-2 --ignore-not-found >/dev/null
+  k -n tenant-a delete pod gateway-host --ignore-not-found --grace-period=0 --force >/dev/null 2>&1
+  k -n tyk-sre-tool-system scale "$TOOL" --replicas=1 >/dev/null
+}
+trap cleanup EXIT
+
+step() { printf '\n%s\n' "$1"; }
+pass() { echo "  PASS  $1"; }
+fail() { echo "  FAIL  $1"; failures=$((failures + 1)); }
+
+# "tenant-a/deploy/gateway" "dashboard.tenant-b"
+reaches() { k -n "${1%%/*}" exec "${1#*/}" -- curl -s -o /dev/null -m 2 "http://$2/hostname" 2>/dev/null; }
+
+# Policies take a moment to reach every node, so retry until the result is the expected one.
+expect() { # open|blocked source target
+  for _ in 1 2 3 4 5; do
+    if reaches "$2" "$3"; then actual=open; else actual=blocked; fi
+    if [ "$actual" = "$1" ]; then pass "$2 -> $3 is $1"; return; fi
+    sleep 1
+  done
+  fail "$2 -> $3 is $actual, expected $1"
+}
+
+A=tenant-a/deploy/gateway
+B=tenant-b/deploy/dashboard
+A_to_B() { expect "$1" "$A" dashboard.tenant-b; }
+B_to_A() { expect "$1" "$B" gateway.tenant-a; }
+bystanders() {
+  expect open "$A" reports.tenant-b
+  expect open "$A" billing.tenant-c
+  expect open tenant-c/deploy/billing dashboard.tenant-b
+}
+second() { sed 's/name: contain-gateway/name: contain-gateway-2/' isolation.yaml; }
+
+step "1. Before isolation, everything is connected"
+A_to_B open; B_to_A open; bystanders
+
+step "2. Isolation blocks both directions and nothing else"
+k apply -f isolation.yaml >/dev/null
+A_to_B blocked; B_to_A blocked; bystanders
+
+step "3. Replacement pods are covered"
+k -n tenant-b rollout restart deploy/dashboard >/dev/null
+k -n tenant-b rollout status deploy/dashboard --timeout=60s >/dev/null
+A_to_B blocked; B_to_A blocked
+
+step "4. With two overlapping isolations, removing one keeps the block"
+second | k apply -f - >/dev/null
+k wait --for=condition=PolicyApplied workloadisolation/contain-gateway-2 --timeout=20s >/dev/null
+k delete workloadisolation contain-gateway >/dev/null
+sleep 3
+A_to_B blocked; B_to_A blocked
+
+step "5. Isolation holds, and can be turned off, while the tool is down"
+k -n tyk-sre-tool-system scale "$TOOL" --replicas=0 >/dev/null
+k -n tyk-sre-tool-system wait --for=delete pod -l control-plane=controller-manager --timeout=30s >/dev/null
+A_to_B blocked
+k delete workloadisolation contain-gateway-2 >/dev/null
+A_to_B open; B_to_A open; bystanders
+k -n tyk-sre-tool-system scale "$TOOL" --replicas=1 >/dev/null
+k -n tyk-sre-tool-system rollout status "$TOOL" --timeout=60s >/dev/null
+
+step "6. Known gap: a pod on the node's network is not isolated, and the tool says so"
+k -n tenant-a run gateway-host --labels=app=gateway --image=registry.k8s.io/e2e-test-images/agnhost:2.53 \
+  --overrides='{"spec":{"hostNetwork":true}}' -- netexec --http-port=18080 >/dev/null
+k -n tenant-a wait --for=condition=Ready pod/gateway-host --timeout=30s >/dev/null
+k apply -f isolation.yaml >/dev/null
+if k wait --for=condition=Warning workloadisolation/contain-gateway --timeout=20s >/dev/null; then
+  pass "status warns: $(k get workloadisolation contain-gateway -o jsonpath='{.status.conditions[?(@.type=="Warning")].message}')"
+else
+  fail "no warning in status"
+fi
+A_to_B blocked
+expect open tenant-a/pod/gateway-host "$(k -n tenant-b get svc dashboard -o jsonpath='{.spec.clusterIP}')"
+
+step "7. Protected namespaces are refused"
+if out=$(sed 's/namespace: tenant-b/namespace: kube-system/; s/contain-gateway/bad/' isolation.yaml | k apply -f - 2>&1); then
+  fail "isolating kube-system was accepted"; k delete workloadisolation bad >/dev/null
+else
+  pass "refused: ${out##*: }"
+fi
+
+echo
+if [ "$failures" -gt 0 ]; then echo "$failures check(s) failed"; exit 1; fi
+echo "All checks passed"

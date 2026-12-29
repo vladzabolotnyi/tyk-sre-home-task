@@ -11,10 +11,14 @@ const (
 
 	// ConditionPodsMatched reports whether both selectors match at least one pod.
 	ConditionPodsMatched = "PodsMatched"
+
+	// ConditionWarning is true when the isolation needs attention even though its policy exists.
+	ConditionWarning = "Warning"
 )
 
 // WorkloadIsolationSpec says which two workloads must not exchange traffic.
 // +kubebuilder:validation:XValidation:rule="self == oldSelf",message="spec is immutable: create a new WorkloadIsolation instead"
+// +kubebuilder:validation:XValidation:rule="dyn(self.a) != dyn(self.b)",message="a and b must be different workloads"
 type WorkloadIsolationSpec struct {
 	// +required
 	A WorkloadSelector `json:"a"`
@@ -40,11 +44,11 @@ type WorkloadSelector struct {
 type WorkloadIsolationStatus struct {
 	// PodsA is how many pods side A matched at the last check.
 	// +optional
-	PodsA int32 `json:"podsA"`
+	PodsA int64 `json:"podsA"`
 
 	// PodsB is how many pods side B matched at the last check.
 	// +optional
-	PodsB int32 `json:"podsB"`
+	PodsB int64 `json:"podsB"`
 
 	// +listType=map
 	// +listMapKey=type
@@ -58,6 +62,7 @@ type WorkloadIsolationStatus struct {
 // +kubebuilder:printcolumn:name="Policy Applied",type=string,JSONPath=`.status.conditions[?(@.type=="PolicyApplied")].status`
 // +kubebuilder:printcolumn:name="Pods A",type=integer,JSONPath=`.status.podsA`
 // +kubebuilder:printcolumn:name="Pods B",type=integer,JSONPath=`.status.podsB`
+// +kubebuilder:printcolumn:name="Warning",type=string,JSONPath=`.status.conditions[?(@.type=="Warning")].status`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 
 // WorkloadIsolation blocks traffic between two workloads for as long as it exists.

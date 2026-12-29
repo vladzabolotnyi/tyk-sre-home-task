@@ -24,6 +24,9 @@ spec:
     - jsonPath: .status.podsB
       name: Pods B
       type: integer
+    - jsonPath: .status.conditions[?(@.type=="Warning")].status
+      name: Warning
+      type: string
     - jsonPath: .metadata.creationTimestamp
       name: Age
       type: date
@@ -191,6 +194,8 @@ spec:
             x-kubernetes-validations:
             - message: 'spec is immutable: create a new WorkloadIsolation instead'
               rule: self == oldSelf
+            - message: a and b must be different workloads
+              rule: dyn(self.a) != dyn(self.b)
           status:
             description: WorkloadIsolationStatus is what the controller last observed.
             properties:
@@ -255,11 +260,11 @@ spec:
                 x-kubernetes-list-type: map
               podsA:
                 description: PodsA is how many pods side A matched at the last check.
-                format: int32
+                format: int64
                 type: integer
               podsB:
                 description: PodsB is how many pods side B matched at the last check.
-                format: int32
+                format: int64
                 type: integer
             type: object
         required:
