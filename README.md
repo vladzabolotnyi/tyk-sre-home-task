@@ -29,6 +29,20 @@ make destroy   # delete the whole cluster
 
 After `make clean`, start again with `make cluster deploy`.
 
+### Install with Helm
+
+On the demo cluster, use `make deploy-helm` instead of `make deploy`. On another cluster, push the image to a
+registry it can reach, then:
+
+```sh
+helm install tyk-sre-tool charts/tyk-sre-tool --namespace tyk-sre-tool-system --create-namespace \
+  --set image.repository=<registry>/tyk-sre-tool --set image.tag=<tag>
+```
+
+That cluster needs the `ClusterNetworkPolicy` CRD and a network plugin that enforces it. Helm never updates or
+deletes CRDs, so apply `charts/tyk-sre-tool/crds` yourself when upgrading. Uninstalling therefore leaves active
+isolations in place, and deleting them still works.
+
 ### Isolate two workloads
 
 ```sh
@@ -133,7 +147,7 @@ protected namespaces. Anything that depends on the cluster right now is a warnin
 can change a minute later and should not stop an SRE containing an incident.
 
 **Never touched.** `kube-system`, `kube-public`, `kube-node-lease` and the tool's own namespace. Add more in
-`config/admission/protected_namespaces.yaml`.
+`config/admission/protected_namespaces.yaml`, or `protectedNamespaces` in the chart.
 
 **What counts as hardened.** Only missing settings are added; explicit ones are never overridden.
 
@@ -159,6 +173,10 @@ remaining apps changed forever, so it waits, reports `NeedsAttention`, and goes 
 survive a restart and cannot drift. If the requests cannot be read, the scrape fails, because reporting zero
 isolations would be worse. The endpoint is plain HTTP without a login, as it only shows counts.
 
+**Manifests and a Helm chart.** The manifests need only kubectl, which keeps the demo simple. The chart is for
+real clusters. `make generate` copies the CRDs and permissions into the chart, and a test fails if the two would
+install anything different.
+
 **Workload types.** Deployments, StatefulSets and DaemonSets are patched, because they replace their pods
 after a change. CronJobs, Jobs, standalone ReplicaSets and Pods, and anything managed by another controller
 are only reported, with the reason.
@@ -169,8 +187,8 @@ are only reported, with the reason.
 ([envtest](https://book.kubebuilder.io/reference/envtest.html)). `envtest` runs no pods and does not clean up
 owned objects, so the scripts above cover traffic, rollouts and policy removal.
 
-GitHub Actions runs the linters, `make test`, and `make verify` on a new kind cluster for every pull request and
-push to `main`.
+GitHub Actions runs the linters, `make test`, and `make verify` on new kind clusters, once per install
+method, for every pull request and push to `main`.
 
 **The tricky case we chose:** `TestReconcileDoesNotRestorePolicyDuringDeletion`. While an isolation is being
 deleted, its policy can disappear first. A controller that simply repairs missing policies would recreate it
@@ -209,8 +227,8 @@ as healthy until the moment it crashes.
 
 ## With more time
 
-Find out why open connections survive and compare with Calico and Cilium; test UDP; add a Helm chart,
-alerting rules, and default resources based on measured usage.
+Find out why open connections survive and compare with Calico and Cilium; test UDP; add alerting
+rules and default resources based on measured usage.
 
 ## Time and feedback on the brief
 

@@ -1,0 +1,331 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.21.0
+  name: workloadhardenings.sre.tyk.io
+spec:
+  group: sre.tyk.io
+  names:
+    kind: WorkloadHardening
+    listKind: WorkloadHardeningList
+    plural: workloadhardenings
+    singular: workloadhardening
+  scope: Cluster
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.mode
+      name: Mode
+      type: string
+    - jsonPath: .status.conditions[?(@.type=="Applied")].reason
+      name: Applied
+      type: string
+    - jsonPath: .status.conditions[?(@.type=="Undone")].reason
+      name: Undone
+      type: string
+    - jsonPath: .status.toPatch
+      name: To Patch
+      type: integer
+    - jsonPath: .status.toReport
+      name: To Report
+      type: integer
+    - jsonPath: .status.compliant
+      name: Compliant
+      type: integer
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: WorkloadHardening finds workloads that lack resource limits or
+          security settings.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: WorkloadHardeningSpec says which workloads to harden and
+              with what defaults.
+            properties:
+              defaults:
+                default: {}
+                description: ResourceDefaults are the values given to containers that
+                  set none of their own.
+                properties:
+                  cpuLimit:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    default: 500m
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
+                  cpuRequest:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    default: 100m
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
+                  memoryLimit:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    default: 512Mi
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
+                  memoryRequest:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    default: 128Mi
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
+                type: object
+                x-kubernetes-validations:
+                - message: cpuRequest must not exceed cpuLimit
+                  rule: '!has(self.cpuRequest) || !has(self.cpuLimit) || quantity(string(self.cpuRequest)).compareTo(quantity(string(self.cpuLimit)))
+                    <= 0'
+                - message: memoryRequest must not exceed memoryLimit
+                  rule: '!has(self.memoryRequest) || !has(self.memoryLimit) || quantity(string(self.memoryRequest)).compareTo(quantity(string(self.memoryLimit)))
+                    <= 0'
+              mode:
+                default: Preview
+                description: HardeningMode says whether a WorkloadHardening only reports
+                  or also changes workloads.
+                enum:
+                - Preview
+                - Apply
+                - Undo
+                type: string
+              namespaces:
+                items:
+                  maxLength: 63
+                  minLength: 1
+                  type: string
+                maxItems: 100
+                minItems: 1
+                type: array
+                x-kubernetes-list-type: set
+              rolloutTimeoutSeconds:
+                default: 300
+                description: RolloutTimeoutSeconds is how long one workload may take
+                  to become healthy before the run stops.
+                format: int32
+                maximum: 3600
+                minimum: 10
+                type: integer
+              selector:
+                description: Selector narrows the workloads by their pod labels, and
+                  covers all of them when left out.
+                properties:
+                  matchExpressions:
+                    description: matchExpressions is a list of label selector requirements.
+                      The requirements are ANDed.
+                    items:
+                      description: |-
+                        A label selector requirement is a selector that contains values, a key, and an operator that
+                        relates the key and values.
+                      properties:
+                        key:
+                          description: key is the label key that the selector applies
+                            to.
+                          type: string
+                        operator:
+                          description: |-
+                            operator represents a key's relationship to a set of values.
+                            Valid operators are In, NotIn, Exists and DoesNotExist.
+                          type: string
+                        values:
+                          description: |-
+                            values is an array of string values. If the operator is In or NotIn,
+                            the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                            the values array must be empty. This array is replaced during a strategic
+                            merge patch.
+                          items:
+                            type: string
+                          type: array
+                          x-kubernetes-list-type: atomic
+                      required:
+                      - key
+                      - operator
+                      type: object
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  matchLabels:
+                    additionalProperties:
+                      type: string
+                    description: |-
+                      matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                      map is equivalent to an element of matchExpressions, whose key field is "key", the
+                      operator is "In", and the values array contains only "value". The requirements are ANDed.
+                    type: object
+                type: object
+                x-kubernetes-map-type: atomic
+            required:
+            - namespaces
+            type: object
+            x-kubernetes-validations:
+            - message: 'only mode can change: create a new WorkloadHardening instead'
+              rule: self.namespaces == oldSelf.namespaces && has(self.selector) ==
+                has(oldSelf.selector) && (!has(self.selector) || self.selector ==
+                oldSelf.selector) && self.defaults == oldSelf.defaults && self.rolloutTimeoutSeconds
+                == oldSelf.rolloutTimeoutSeconds
+            - message: mode can only go from Preview to Apply to Undo
+              rule: oldSelf.mode == self.mode || (oldSelf.mode == 'Preview' && self.mode
+                == 'Apply') || (oldSelf.mode == 'Apply' && self.mode == 'Undo')
+            - message: only a WorkloadHardening that was applied can be undone
+              optionalOldSelf: true
+              rule: self.mode != 'Undo' || oldSelf.hasValue()
+          status:
+            description: WorkloadHardeningStatus is what the controller last observed.
+            properties:
+              compliant:
+                description: Compliant is how many workloads need nothing.
+                format: int64
+                type: integer
+              conditions:
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              toPatch:
+                description: ToPatch is how many workloads have changes the tool can
+                  apply.
+                format: int64
+                type: integer
+              toReport:
+                description: ToReport is how many workloads only a person can fix.
+                format: int64
+                type: integer
+              workloads:
+                description: Workloads lists every workload that is not compliant.
+                items:
+                  description: WorkloadReport is the result for one workload.
+                  properties:
+                    action:
+                      description: HardeningAction says what the tool would do with
+                        a workload.
+                      type: string
+                    changes:
+                      description: Changes are the settings that are missing and safe
+                        to add.
+                      items:
+                        type: string
+                      type: array
+                      x-kubernetes-list-type: atomic
+                    findings:
+                      description: Findings are the problems that a person has to
+                        judge.
+                      items:
+                        type: string
+                      type: array
+                      x-kubernetes-list-type: atomic
+                    healthySince:
+                      description: HealthySince is when the changed workload was first
+                        seen healthy without interruption.
+                      format: date-time
+                      type: string
+                    kind:
+                      type: string
+                    name:
+                      type: string
+                    namespace:
+                      type: string
+                    reason:
+                      description: Reason explains why the workload is only reported,
+                        was skipped or failed.
+                      type: string
+                    result:
+                      description: Result is only set when mode is Apply or Undo.
+                      type: string
+                    startedAt:
+                      description: StartedAt is when the tool began to change this
+                        workload.
+                      format: date-time
+                      type: string
+                  required:
+                  - action
+                  - kind
+                  - name
+                  - namespace
+                  type: object
+                type: array
+                x-kubernetes-list-type: atomic
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

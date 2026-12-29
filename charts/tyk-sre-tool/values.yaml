@@ -1,0 +1,27 @@
+image:
+  repository: tyk-sre-tool
+  # Defaults to the chart's appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+# With more than one, a standby takes over when the active one stops.
+replicas: 1
+
+# Requests that target these namespaces are refused, as well as the namespace the tool is installed in.
+protectedNamespaces:
+  - kube-system
+  - kube-public
+  - kube-node-lease
+
+metrics:
+  port: 8080
+
+resources:
+  limits:
+    cpu: 500m
+    memory: 128Mi
+  requests:
+    cpu: 10m
+    memory: 64Mi

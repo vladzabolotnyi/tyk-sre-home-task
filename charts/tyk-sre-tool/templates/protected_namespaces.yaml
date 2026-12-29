@@ -1,0 +1,40 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ .Release.Name }}-protected-namespaces
+  labels:
+    {{- include "tool.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["sre.tyk.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE"]
+        resources: ["workloadisolations", "workloadhardenings"]
+  variables:
+    - name: protected
+      expression: >-
+        ['{{ append .Values.protectedNamespaces .Release.Namespace | uniq | join "', '" }}']
+    - name: requested
+      expression: >-
+        request.resource.resource == 'workloadhardenings'
+        ? object.spec.namespaces
+        : [object.spec.a.namespace, object.spec.b.namespace]
+    - name: refused
+      expression: >-
+        variables.requested.filter(ns, ns in variables.protected)
+  validations:
+    - expression: size(variables.refused) == 0
+      messageExpression: >-
+        'namespace ' + variables.refused[0] + ' is protected: touching it could break the cluster'
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ .Release.Name }}-protected-namespaces
+  labels:
+    {{- include "tool.labels" . | nindent 4 }}
+spec:
+  policyName: {{ .Release.Name }}-protected-namespaces
+  validationActions: ["Deny"]
