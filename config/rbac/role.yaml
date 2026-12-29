@@ -1,0 +1,14 @@
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: manager-role
+rules:
+- apiGroups:
+  - sre.tyk.io
+  resources:
+  - workloadisolations
+  verbs:
+  - get
+  - list
+  - watch

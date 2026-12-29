@@ -67,12 +67,27 @@ linters:
     # Running both versions reports every finding twice, sometimes contradicting.
     - wsl
     - gomodguard
+    # Kubernetes types, ours included, have many optional fields, and an
+    # empty one is meaningful. Filling in every field would bury the few we set.
+    - exhaustruct
+    - exhaustruct_v5
+    # Forbids `if err := f(); err != nil`, which is idiomatic Go.
+    - noinlineerr
 
   exclusions:
     rules:
-      # Tests check behaviour against known-good literal values (a stat of
-      # 39 after a Season, a label boundary at 25). Naming each one would
-      # hide the worked example the test exists to show.
+      # Kubernetes API packages register their types this way.
+      - path: ^api/
+        linters:
+          - gochecknoglobals
+          - gochecknoinits
+      # `json:",inline"` is a Kubernetes convention.
+      - path: ^api/
+        linters:
+          - revive
+        text: "struct-tag:"
+      # Tests check behaviour against known-good literal values. Naming each
+      # one would hide the worked example the test exists to show.
       - path: _test\.go
         linters:
           - mnd
@@ -87,59 +102,11 @@ linters:
     depguard:
       rules:
         main:
-          files:
-            - "$all"
-            - "!$test"
-            - "!**/internal/testdb/**"
           allow:
             - $gostd
-            - github.com/vladzabolotnyi/enumbrio
-            - github.com/a-h/templ
-            - github.com/pressly/goose/v3
-            - gorm.io/gorm
-            - gorm.io/driver/postgres
-            # Event files' headers (ADR 0005).
-            - go.yaml.in/yaml/v3
-            # Career Cards' preview images: drawing text, with the Go fonts.
-            - golang.org/x/image
-        tests:
-          files:
-            - "$test"
-            - "**/internal/testdb/**"
-          allow:
-            - $gostd
-            - github.com/vladzabolotnyi/enumbrio
-            - github.com/cucumber/godog
-            - github.com/jackc/pgx/v5
-            - github.com/testcontainers/testcontainers-go
-
-    # Event files' headers are written by hand (ADR 0005, 0009), and
-    # snake_case keys read best there. JSON stays camelCase.
-    tagliatelle:
-      case:
-        rules:
-          json: camel
-          yaml: snake
-
-    # Short names are idiomatic Go for these conventional declarations.
-    varnamelen:
-      ignore-decls:
-        - w http.ResponseWriter
-        - r *http.Request
-        - tx *gorm.DB
-        - t *testing.T
-        - m *testing.M
-        - sc *godog.ScenarioContext
-
-    # Only our own structs must be filled in full. Library structs such as
-    # http.Server or gorm.Config have dozens of optional fields.
-    exhaustruct:
-      # Each pattern must match the whole type name, package path included.
-      exclude:
-        - 'net/http\..+'
-        - 'gorm\.io/.+'
-        - 'github\.com/cucumber/godog.+'
-
+            - github.com/vladzabolotnyi/tyk-sre-home-task
+            - k8s.io
+            - sigs.k8s.io
 
     usestdlibvars:
       # Suggest the use of http.MethodXX.

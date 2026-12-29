@@ -1,0 +1,6 @@
+namespace: tyk-sre-tool-system
+namePrefix: tyk-sre-tool-
+resources:
+  - ../crd
+  - ../rbac
+  - ../manager

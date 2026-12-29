@@ -1,0 +1,2 @@
+resources:
+  - bases/sre.tyk.io_workloadisolations.yaml

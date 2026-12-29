@@ -1,3 +1,7 @@
 # Local notes and the assignment brief: never commit.
 PLAN.md
 *.pdf
+
+# Build output and tools
+bin/
+cover.out
