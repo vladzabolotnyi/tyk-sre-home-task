@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Proves that hardening keeps healthy apps running, and stops before a bad change spreads.
+# Proves that hardening keeps healthy apps running, stops before a bad change spreads, and can be undone.
 # Works in its own namespaces. Needs `make cluster deploy` first. Takes about two minutes.
 if [ "${BASH_SOURCE[0]:-}" != "$0" ]; then
   echo "Run this script directly, not with 'source': it could not clean up after itself."
@@ -58,6 +58,9 @@ field() { k -n "$1" get "$2" -o jsonpath="$3"; }
 result() { k get workloadhardening "$1" -o jsonpath="{.status.workloads[?(@.name==\"$2\")].result}"; }
 outcome() { k get workloadhardening "$1" -o jsonpath='{.status.conditions[?(@.type=="Applied")].reason}'; }
 finished() { for _ in $(seq 60); do case "$(outcome "$1")" in Completed | RolloutFailed) return 0 ;; esac; sleep 2; done; return 1; }
+templates() { k -n "$1" get deploy,sts -o jsonpath='{range .items[*]}{.metadata.name}: {.spec.template}{"\n"}{end}'; }
+undo() { k patch workloadhardening "$1" --type merge -p '{"spec":{"mode":"Undo"}}' >/dev/null; }
+undone() { k wait --for=condition=Undone "workloadhardening/$1" --timeout=150s >/dev/null; }
 
 for ns in verify-good verify-bad; do k create ns "$ns" --dry-run=client -o yaml | k apply -f - >/dev/null; done
 {
@@ -69,6 +72,8 @@ for ns in verify-good verify-bad; do k create ns "$ns" --dry-run=client -o yaml 
 for w in good/deploy/runs-as-root good/sts/runs-as-user bad/deploy/a-too-hungry bad/deploy/b-next; do
   k -n "verify-${w%%/*}" rollout status "${w#*/}" --timeout=90s >/dev/null
 done
+good_before=$(templates verify-good)
+bad_before=$(templates verify-bad)
 before=$(field verify-bad deploy/b-next '{.metadata.generation}')
 
 # Both runs work side by side. The bad one gives apps far too little memory to start.
@@ -91,9 +96,14 @@ check "the next app was left alone" [ "$(field verify-bad deploy/b-next '{.metad
 check "both old pods of the broken app still serve" [ "$(field verify-bad deploy/a-too-hungry '{.status.availableReplicas}')" = 2 ]
 echo "  status says: $(k get workloadhardening verify-bad -o jsonpath='{.status.conditions[?(@.type=="Applied")].message}')"
 
-step "3. The suggested undo command works"
-k -n verify-bad rollout undo deployment/a-too-hungry >/dev/null
-check "app recovered" k -n verify-bad rollout status deploy/a-too-hungry --timeout=60s
+step "3. Undo restores both runs, starting with the broken app"
+undo verify-bad
+undo verify-good
+check "the broken app is healthy again" undone verify-bad
+check "the healthy apps were undone too" undone verify-good
+check "the broken app is exactly as before" [ "$(templates verify-bad)" = "$bad_before" ]
+check "the healthy apps are exactly as before" [ "$(templates verify-good)" = "$good_before" ]
+check "the app that was never changed was skipped" [ "$(result verify-bad b-next)" = Skipped ]
 
 echo
 if [ "$failures" -gt 0 ]; then echo "$failures check(s) failed"; exit 1; fi

@@ -21,6 +21,9 @@ spec:
     - jsonPath: .status.conditions[?(@.type=="Applied")].reason
       name: Applied
       type: string
+    - jsonPath: .status.conditions[?(@.type=="Undone")].reason
+      name: Undone
+      type: string
     - jsonPath: .status.toPatch
       name: To Patch
       type: integer
@@ -108,6 +111,7 @@ spec:
                 enum:
                 - Preview
                 - Apply
+                - Undo
                 type: string
               namespaces:
                 items:
@@ -182,8 +186,12 @@ spec:
                 has(oldSelf.selector) && (!has(self.selector) || self.selector ==
                 oldSelf.selector) && self.defaults == oldSelf.defaults && self.rolloutTimeoutSeconds
                 == oldSelf.rolloutTimeoutSeconds
-            - message: mode cannot go back from Apply to Preview
-              rule: oldSelf.mode != 'Apply' || self.mode == 'Apply'
+            - message: mode can only go from Preview to Apply to Undo
+              rule: oldSelf.mode == self.mode || (oldSelf.mode == 'Preview' && self.mode
+                == 'Apply') || (oldSelf.mode == 'Apply' && self.mode == 'Undo')
+            - message: only a WorkloadHardening that was applied can be undone
+              optionalOldSelf: true
+              rule: self.mode != 'Undo' || oldSelf.hasValue()
           status:
             description: WorkloadHardeningStatus is what the controller last observed.
             properties:
@@ -298,7 +306,7 @@ spec:
                         was skipped or failed.
                       type: string
                     result:
-                      description: Result is only set when mode is Apply.
+                      description: Result is only set when mode is Apply or Undo.
                       type: string
                     startedAt:
                       description: StartedAt is when the tool began to change this

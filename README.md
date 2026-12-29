@@ -5,7 +5,7 @@ A Kubernetes controller that gives SREs two on-demand actions:
 | Create a | To |
 |---|---|
 | `WorkloadIsolation` | Stop two workloads exchanging traffic. Delete it to reconnect them. |
-| `WorkloadHardening` | Find workloads without resource limits or a hardened `securityContext`, preview the fix, then apply it. |
+| `WorkloadHardening` | Find workloads without resource limits or a hardened `securityContext`, preview the fix, apply it, and undo it. |
 
 ## Try it
 
@@ -52,9 +52,11 @@ k get workloadhardening harden-tenants -o yaml      # what would change, and wha
 
 k patch workloadhardening harden-tenants --type merge -p '{"spec":{"mode":"Apply"}}'
 k get workloadhardening -w
+
+k patch workloadhardening harden-tenants --type merge -p '{"spec":{"mode":"Undo"}}'     # after Apply
 ```
 
-Applying restarts the workloads it changes.
+Applying and undoing both restart the workloads they change.
 
 ## How it works
 
@@ -76,8 +78,11 @@ SRE ── kubectl ──> API server ──> refuses unsafe requests (validatio
   someone edits or deletes the policy, the controller restores it.
 - **Hardening.** One function, `hardening.Harden`, decides every change, and both preview and apply use
   it. Apply patches one workload, waits until it is healthy and stays so for 20 seconds, then moves on.
-  It stops at the first failure and gives the undo command. Progress is saved in `status` before each
-  patch, so a restart resumes the run.
+  It stops at the first failure. Progress is saved in `status` before each patch, so a restart resumes the
+  run.
+- **Undo.** `status` lists every setting the tool added. Undo removes those settings through the same health
+  checks, starting with an app that failed, and keeps anything edited since. It can also interrupt a running
+  apply.
 
 ## How isolation was verified
 
@@ -93,7 +98,8 @@ checks that:
 7. protected namespaces are refused.
 
 `demo/verify-hardening.sh` hardens healthy apps, then breaks one on purpose and checks that its old pods
-keep serving, the next app is not touched, and the undo command works.
+keep serving and the next app is not touched. It then undoes both runs and checks that every pod template is
+exactly as it was.
 
 ## Decisions
 
@@ -128,6 +134,14 @@ can change a minute later and should not stop an SRE containing an incident.
 **Default resources.** Requests of `100m` CPU and `128Mi`, limits of `500m` and `512Mi`, all overridable in
 the request. These are starting points, not measurements, which is why preview comes first. If a container
 has a limit but no request it is left alone, because Kubernetes already uses the limit as the request.
+
+**Undo from `status`, not `kubectl rollout undo` or saved copies.** `rollout undo` goes back to the previous
+version of the whole pod template, including unrelated changes made since. Saving the original pod spec is not
+needed: the tool only adds missing settings, so undoing means removing them. If someone has since set their own
+limit, our request stays, because without one Kubernetes would use the whole limit as the request.
+
+**Apply stops at a failure, undo waits.** A failed apply should not spread. A failed undo should not leave the
+remaining apps changed forever, so it waits, reports `NeedsAttention`, and goes on once the app is healthy.
 
 **Workload types.** Deployments, StatefulSets and DaemonSets are patched, because they replace their pods
 after a change. CronJobs, Jobs, standalone ReplicaSets and Pods, and anything managed by another controller
@@ -168,8 +182,10 @@ as healthy until the moment it crashes.
 
 **Hardening**
 
-- A failed StatefulSet rollout leaves one pod down until someone undoes the change *and* deletes the broken
+- A failed StatefulSet rollout leaves one pod down until the change is undone *and* someone deletes the broken
   pod. With a single replica, the app is down.
+- Undo works only while the `WorkloadHardening` exists, because deleting it deletes the list of changes.
+- If someone deliberately sets the same value the tool added, undo cannot tell the difference and removes it.
 - Helm or GitOps may revert the change later. The fix belongs in their source too.
 - A namespace's `LimitRange` or `ResourceQuota` is not checked beforehand. If it blocks new pods, the rollout
   fails and the run stops.
@@ -177,13 +193,8 @@ as healthy until the moment it crashes.
 
 ## With more time
 
-**Undo for hardening.** Before patching, save the original value of each changed field in an annotation on
-the workload. An `Undo` mode would restore only the fields that still have our value, one workload at a time
-through the same health checks. `kubectl rollout undo` is not enough, because it also reverts anything else
-that changed since.
-
-**Then:** find out why open connections survive and compare with Calico and Cilium; test UDP; add metrics for active isolations and failed runs, a Helm chart, and default resources based on
-measured usage.
+Find out why open connections survive and compare with Calico and Cilium; test UDP; add metrics for active
+isolations and failed runs, a Helm chart, and default resources based on measured usage.
 
 ## Time and feedback on the brief
 

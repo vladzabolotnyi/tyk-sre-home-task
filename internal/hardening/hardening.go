@@ -17,6 +17,11 @@ const (
 	dropAll corev1.Capability = "ALL"
 
 	wholePod = "pod"
+
+	seccompDefault = "seccompProfile=RuntimeDefault"
+	noEscalation   = "allowPrivilegeEscalation=false"
+	nonRoot        = "runAsNonRoot=true"
+	dropsAll       = "capabilities.drop=ALL"
 )
 
 // Plan describes what Harden changed and what it left for a person to judge.
@@ -59,11 +64,11 @@ type hardener struct {
 }
 
 func (h *hardener) change(where, setting string) {
-	h.plan.Changes = append(h.plan.Changes, where+": "+setting)
+	h.plan.Changes = append(h.plan.Changes, describe(where, setting))
 }
 
 func (h *hardener) finding(where, problem string) {
-	h.plan.Findings = append(h.plan.Findings, where+": "+problem)
+	h.plan.Findings = append(h.plan.Findings, describe(where, problem))
 }
 
 func (h *hardener) seccomp() {
@@ -85,7 +90,7 @@ func (h *hardener) seccomp() {
 	}
 
 	h.pod.SecurityContext.SeccompProfile = &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault}
-	h.change(wholePod, "seccompProfile=RuntimeDefault")
+	h.change(wholePod, seccompDefault)
 }
 
 func (h *hardener) container(container *corev1.Container) {
@@ -115,13 +120,13 @@ func (h *hardener) resource(container *corev1.Container, name corev1.ResourceNam
 
 	if existing, hasRequest := container.Resources.Requests[name]; !hasRequest {
 		setQuantity(&container.Resources.Requests, name, *request)
-		h.change(container.Name, fmt.Sprintf("requests.%s=%s", name, request))
+		h.change(container.Name, requestSetting(name, *request))
 	} else if existing.Cmp(newLimit) > 0 {
 		newLimit = existing
 	}
 
 	setQuantity(&container.Resources.Limits, name, newLimit)
-	h.change(container.Name, fmt.Sprintf("limits.%s=%s", name, &newLimit))
+	h.change(container.Name, limitSetting(name, newLimit))
 }
 
 func (h *hardener) security(container *corev1.Container) {
@@ -154,7 +159,7 @@ func (h *hardener) privilegeEscalation(container *corev1.Container) {
 		h.finding(container.Name, "adds SYS_ADMIN, which conflicts with allowPrivilegeEscalation=false")
 	default:
 		container.SecurityContext.AllowPrivilegeEscalation = new(false)
-		h.change(container.Name, "allowPrivilegeEscalation=false")
+		h.change(container.Name, noEscalation)
 	}
 }
 
@@ -163,7 +168,7 @@ func (h *hardener) nonRoot(container *corev1.Container) {
 	case required != nil && *required:
 	case h.declaresNonRootUser(container) && required == nil:
 		container.SecurityContext.RunAsNonRoot = new(true)
-		h.change(container.Name, "runAsNonRoot=true")
+		h.change(container.Name, nonRoot)
 	default:
 		h.finding(container.Name,
 			"may run as root: no non-root user is declared, so runAsNonRoot could stop it from starting")
@@ -184,7 +189,7 @@ func (h *hardener) capabilities(container *corev1.Container) {
 	case ptr.Deref(h.runAsNonRoot(container), false):
 		capabilities.Drop = []corev1.Capability{dropAll}
 
-		h.change(container.Name, "capabilities.drop=ALL")
+		h.change(container.Name, dropsAll)
 	default:
 		h.finding(container.Name, "keeps the default capabilities, because an app running as root may need them")
 	}
@@ -219,6 +224,20 @@ func (h *hardener) declaresNonRootUser(container *corev1.Container) bool {
 	}
 
 	return user != nil && *user > 0
+}
+
+func describe(where, what string) string {
+	return where + ": " + what
+}
+
+type quantitySetting func(corev1.ResourceName, resource.Quantity) string
+
+func requestSetting(name corev1.ResourceName, value resource.Quantity) string {
+	return fmt.Sprintf("requests.%s=%s", name, &value)
+}
+
+func limitSetting(name corev1.ResourceName, value resource.Quantity) string {
+	return fmt.Sprintf("limits.%s=%s", name, &value)
 }
 
 func addsSysAdmin(container *corev1.Container) bool {

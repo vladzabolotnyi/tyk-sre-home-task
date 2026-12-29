@@ -2,7 +2,9 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -33,6 +35,8 @@ const (
 	reasonFailed     = "RolloutFailed"
 	reasonTooMany    = "TooManyWorkloads"
 )
+
+var errRefused = errors.New("the API server refused the change")
 
 func (r *WorkloadHardeningReconciler) apply(
 	ctx context.Context, request *srev1alpha1.WorkloadHardening,
@@ -148,17 +152,41 @@ func (r *WorkloadHardeningReconciler) rollOut(
 	}
 
 	original := target.object.DeepCopyObject()
+	missing := hardening.Harden(target.pod, &request.Spec.Defaults).Changes
 
-	switch missing := len(hardening.Harden(target.pod, &request.Spec.Defaults).Changes) > 0; {
-	case missing && r.timedOut(request, report):
+	switch {
+	case len(missing) == 0:
+		return r.watch(ctx, request, report, &target)
+	case r.timedOut(request, report):
 		stop(request, report, "something keeps undoing the change")
 
 		return nil
-	case missing:
-		return r.patch(ctx, request, report, original, target.object)
+	case recordNew(report, missing):
+		return nil
 	default:
-		return r.watch(ctx, request, report, &target)
 	}
+
+	err = r.patch(ctx, original, &target)
+	if errors.Is(err, errRefused) {
+		stop(request, report, err.Error())
+
+		return nil
+	}
+
+	return err
+}
+
+// Undo can only remove what status lists, so a change must be saved there before it is made.
+func recordNew(report *srev1alpha1.WorkloadReport, changes []string) bool {
+	before := len(report.Changes)
+
+	for _, change := range changes {
+		if !slices.Contains(report.Changes, change) {
+			report.Changes = append(report.Changes, change)
+		}
+	}
+
+	return len(report.Changes) > before
 }
 
 func (r *WorkloadHardeningReconciler) watch(
@@ -170,17 +198,35 @@ func (r *WorkloadHardeningReconciler) watch(
 		return err
 	}
 
-	switch {
-	case isRolledOut(target.object) && !crashedSince(pods, r.Now().Add(-healthyFor)):
-		r.confirmHealthy(report)
-	case r.timedOut(request, report):
-		stop(request, report, fmt.Sprintf("not healthy after %ds%s",
-			request.Spec.RolloutTimeoutSeconds, waitingReason(pods)))
+	switch stable := r.isStable(report, target, pods); {
+	case stable:
+		report.Result = srev1alpha1.ResultHealthy
+	case report.HealthySince == nil && r.timedOut(request, report):
+		stop(request, report, notHealthy(request, pods))
 	default:
-		report.HealthySince = nil
 	}
 
 	return nil
+}
+
+func (r *WorkloadHardeningReconciler) isStable(
+	report *srev1alpha1.WorkloadReport, target *workload, pods []corev1.Pod,
+) bool {
+	if !isRolledOut(target.object) || crashedSince(pods, r.Now().Add(-healthyFor)) {
+		report.HealthySince = nil
+
+		return false
+	}
+
+	if report.HealthySince == nil {
+		report.HealthySince = new(metav1.NewTime(r.Now()))
+	}
+
+	return r.Now().Sub(report.HealthySince.Time) >= healthyFor
+}
+
+func notHealthy(request *srev1alpha1.WorkloadHardening, pods []corev1.Pod) string {
+	return fmt.Sprintf("not healthy after %ds%s", request.Spec.RolloutTimeoutSeconds, waitingReason(pods))
 }
 
 func (r *WorkloadHardeningReconciler) timedOut(
@@ -191,42 +237,27 @@ func (r *WorkloadHardeningReconciler) timedOut(
 	return r.Now().Sub(report.StartedAt.Time) > timeout
 }
 
-func (r *WorkloadHardeningReconciler) patch(
-	ctx context.Context, request *srev1alpha1.WorkloadHardening, report *srev1alpha1.WorkloadReport,
-	original runtime.Object, hardened client.Object,
-) error {
+func (r *WorkloadHardeningReconciler) patch(ctx context.Context, original runtime.Object, target *workload) error {
 	base, isObject := original.(client.Object)
 	if !isObject {
-		return fmt.Errorf("%w: %s", errNotPatchable, report.Kind)
+		return fmt.Errorf("%w: %s", errNotPatchable, target.kind)
 	}
 
+	key := client.ObjectKeyFromObject(target.object)
 	patch := client.StrategicMergeFrom(base, client.MergeFromWithOptimisticLock{})
 
-	err := r.Patch(ctx, hardened, patch, client.FieldOwner(fieldOwner))
+	err := r.Patch(ctx, target.object, patch, client.FieldOwner(fieldOwner))
 	if apierrors.IsInvalid(err) || apierrors.IsForbidden(err) {
-		stop(request, report, "Kubernetes refused the change: "+err.Error())
-
-		return nil
+		return fmt.Errorf("%w: %w", errRefused, err)
 	}
 
 	if err != nil {
-		return fmt.Errorf("patch %s %s: %w", report.Kind, keyOf(report), err)
+		return fmt.Errorf("patch %s %s: %w", target.kind, key, err)
 	}
 
-	logf.FromContext(ctx).Info("Hardened workload",
-		"kind", report.Kind, "workload", keyOf(report), "changes", report.Changes)
+	logf.FromContext(ctx).Info("Changed workload", "kind", target.kind, "workload", key)
 
 	return nil
-}
-
-func (r *WorkloadHardeningReconciler) confirmHealthy(report *srev1alpha1.WorkloadReport) {
-	if report.HealthySince == nil {
-		report.HealthySince = new(metav1.NewTime(r.Now()))
-	}
-
-	if r.Now().Sub(report.HealthySince.Time) >= healthyFor {
-		report.Result = srev1alpha1.ResultHealthy
-	}
 }
 
 func (r *WorkloadHardeningReconciler) podsOf(ctx context.Context, target *workload) ([]corev1.Pod, error) {
@@ -258,7 +289,7 @@ func stop(request *srev1alpha1.WorkloadHardening, report *srev1alpha1.WorkloadRe
 	}
 
 	setApplied(request, metav1.ConditionFalse, reasonFailed, fmt.Sprintf(
-		"Stopped at %s %s/%s: %s. To undo its change: %s",
+		"Stopped at %s %s/%s: %s. To undo every change of this run, set mode to Undo. To undo only this one: %s",
 		report.Kind, report.Namespace, report.Name, reason, undo))
 }
 
@@ -286,8 +317,15 @@ func keyOf(report *srev1alpha1.WorkloadReport) client.ObjectKey {
 func setApplied(
 	request *srev1alpha1.WorkloadHardening, conditionStatus metav1.ConditionStatus, reason, message string,
 ) {
+	setCondition(request, srev1alpha1.ConditionApplied, conditionStatus, reason, message)
+}
+
+func setCondition(
+	request *srev1alpha1.WorkloadHardening, name string,
+	conditionStatus metav1.ConditionStatus, reason, message string,
+) {
 	meta.SetStatusCondition(&request.Status.Conditions, metav1.Condition{
-		Type:               srev1alpha1.ConditionApplied,
+		Type:               name,
 		Status:             conditionStatus,
 		Reason:             reason,
 		Message:            message,

@@ -27,6 +27,8 @@ const (
 	maxReportedWorkloads = 500
 )
 
+var errUnknownMode = errors.New("unknown mode")
+
 // WorkloadHardeningReconciler finds and fills in missing resource limits and security settings.
 type WorkloadHardeningReconciler struct {
 	client.Client
@@ -43,7 +45,7 @@ type WorkloadHardeningReconciler struct {
 // +kubebuilder:rbac:groups=apps,resources=deployments;statefulsets;daemonsets,verbs=get;patch
 // +kubebuilder:rbac:groups=batch,resources=cronjobs;jobs,verbs=list
 
-// Reconcile refreshes a preview, or takes the next small step of applying one.
+// Reconcile refreshes a preview, or takes the next small step of applying or undoing one.
 func (r *WorkloadHardeningReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	var request srev1alpha1.WorkloadHardening
 	if err := r.Get(ctx, req.NamespacedName, &request); err != nil {
@@ -54,23 +56,16 @@ func (r *WorkloadHardeningReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		return ctrl.Result{}, fmt.Errorf("get WorkloadHardening: %w", err)
 	}
 
-	if request.Spec.Mode == srev1alpha1.ModeApply {
+	switch request.Spec.Mode {
+	case srev1alpha1.ModeApply:
 		return r.apply(ctx, &request)
+	case srev1alpha1.ModeUndo:
+		return r.undo(ctx, &request)
+	case srev1alpha1.ModePreview:
+		return r.refreshPreview(ctx, &request)
+	default:
+		return ctrl.Result{}, fmt.Errorf("%w: %s", errUnknownMode, request.Spec.Mode)
 	}
-
-	before := request.Status.DeepCopy()
-	previewErr := r.preview(ctx, &request)
-
-	var statusErr error
-	if !equality.Semantic.DeepEqual(before, &request.Status) {
-		statusErr = r.Status().Update(ctx, &request)
-	}
-
-	if err := errors.Join(previewErr, statusErr); err != nil {
-		return ctrl.Result{}, fmt.Errorf("reconcile WorkloadHardening: %w", err)
-	}
-
-	return ctrl.Result{RequeueAfter: previewRefresh}, nil
 }
 
 // SetupWithManager registers the controller and what it watches.
@@ -84,6 +79,24 @@ func (r *WorkloadHardeningReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 
 	return nil
+}
+
+func (r *WorkloadHardeningReconciler) refreshPreview(
+	ctx context.Context, request *srev1alpha1.WorkloadHardening,
+) (ctrl.Result, error) {
+	before := request.Status.DeepCopy()
+	previewErr := r.preview(ctx, request)
+
+	var statusErr error
+	if !equality.Semantic.DeepEqual(before, &request.Status) {
+		statusErr = r.Status().Update(ctx, request)
+	}
+
+	if err := errors.Join(previewErr, statusErr); err != nil {
+		return ctrl.Result{}, fmt.Errorf("reconcile WorkloadHardening: %w", err)
+	}
+
+	return ctrl.Result{RequeueAfter: previewRefresh}, nil
 }
 
 func (r *WorkloadHardeningReconciler) preview(ctx context.Context, request *srev1alpha1.WorkloadHardening) error {

@@ -12,10 +12,13 @@ const (
 
 	// ConditionApplied is true once every change was applied and stayed healthy.
 	ConditionApplied = "Applied"
+
+	// ConditionUndone is true once the applied changes were removed again.
+	ConditionUndone = "Undone"
 )
 
 // HardeningMode says whether a WorkloadHardening only reports or also changes workloads.
-// +kubebuilder:validation:Enum=Preview;Apply
+// +kubebuilder:validation:Enum=Preview;Apply;Undo
 type HardeningMode string
 
 const (
@@ -24,6 +27,9 @@ const (
 
 	// ModeApply makes the changes once, one workload at a time.
 	ModeApply HardeningMode = "Apply"
+
+	// ModeUndo removes the changes that this request applied, one workload at a time.
+	ModeUndo HardeningMode = "Undo"
 )
 
 // HardeningAction says what the tool would do with a workload.
@@ -55,11 +61,15 @@ const (
 
 	// ResultSkipped means the workload was not changed, for the given reason.
 	ResultSkipped RolloutResult = "Skipped"
+
+	// ResultUndone means the changes were removed and the workload stayed healthy.
+	ResultUndone RolloutResult = "Undone"
 )
 
 // WorkloadHardeningSpec says which workloads to harden and with what defaults.
 // +kubebuilder:validation:XValidation:rule="self.namespaces == oldSelf.namespaces && has(self.selector) == has(oldSelf.selector) && (!has(self.selector) || self.selector == oldSelf.selector) && self.defaults == oldSelf.defaults && self.rolloutTimeoutSeconds == oldSelf.rolloutTimeoutSeconds",message="only mode can change: create a new WorkloadHardening instead"
-// +kubebuilder:validation:XValidation:rule="oldSelf.mode != 'Apply' || self.mode == 'Apply'",message="mode cannot go back from Apply to Preview"
+// +kubebuilder:validation:XValidation:rule="oldSelf.mode == self.mode || (oldSelf.mode == 'Preview' && self.mode == 'Apply') || (oldSelf.mode == 'Apply' && self.mode == 'Undo')",message="mode can only go from Preview to Apply to Undo"
+// +kubebuilder:validation:XValidation:rule="self.mode != 'Undo' || oldSelf.hasValue()",optionalOldSelf=true,message="only a WorkloadHardening that was applied can be undone"
 type WorkloadHardeningSpec struct {
 	// +required
 	// +listType=set
@@ -156,7 +166,7 @@ type WorkloadReport struct {
 	// +listType=atomic
 	Findings []string `json:"findings,omitempty"`
 
-	// Result is only set when mode is Apply.
+	// Result is only set when mode is Apply or Undo.
 	// +optional
 	Result RolloutResult `json:"result,omitempty"`
 
@@ -174,6 +184,7 @@ type WorkloadReport struct {
 // +kubebuilder:resource:scope=Cluster
 // +kubebuilder:printcolumn:name="Mode",type=string,JSONPath=`.spec.mode`
 // +kubebuilder:printcolumn:name="Applied",type=string,JSONPath=`.status.conditions[?(@.type=="Applied")].reason`
+// +kubebuilder:printcolumn:name="Undone",type=string,JSONPath=`.status.conditions[?(@.type=="Undone")].reason`
 // +kubebuilder:printcolumn:name="To Patch",type=integer,JSONPath=`.status.toPatch`
 // +kubebuilder:printcolumn:name="To Report",type=integer,JSONPath=`.status.toReport`
 // +kubebuilder:printcolumn:name="Compliant",type=integer,JSONPath=`.status.compliant`
