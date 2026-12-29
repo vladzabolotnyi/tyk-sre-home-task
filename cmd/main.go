@@ -17,6 +17,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+	policyv1beta1 "sigs.k8s.io/network-policy-api/apis/v1beta1"
 
 	srev1alpha1 "github.com/vladzabolotnyi/tyk-sre-home-task/api/v1alpha1"
 	"github.com/vladzabolotnyi/tyk-sre-home-task/internal/controller"
@@ -44,7 +45,13 @@ func main() {
 
 func run(ctx context.Context, probeAddr string, leaderElect bool) error {
 	scheme := runtime.NewScheme()
-	if err := errors.Join(clientgoscheme.AddToScheme(scheme), srev1alpha1.AddToScheme(scheme)); err != nil {
+
+	err := errors.Join(
+		clientgoscheme.AddToScheme(scheme),
+		policyv1beta1.Install(scheme),
+		srev1alpha1.AddToScheme(scheme),
+	)
+	if err != nil {
 		return fmt.Errorf("build scheme: %w", err)
 	}
 

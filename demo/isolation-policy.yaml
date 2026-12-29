@@ -4,7 +4,7 @@ metadata:
   name: isolate-gateways
 spec:
   tier: Admin
-  priority: 10
+  priority: 0
   subject:
     pods:
       namespaceSelector:

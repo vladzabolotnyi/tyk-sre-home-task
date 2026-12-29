@@ -73,6 +73,8 @@ linters:
     - exhaustruct_v5
     # Forbids `if err := f(); err != nil`, which is idiomatic Go.
     - noinlineerr
+    # Our tests check unexported functions directly.
+    - testpackage
 
   exclusions:
     rules:
@@ -81,6 +83,10 @@ linters:
         linters:
           - gochecknoglobals
           - gochecknoinits
+      # Kubebuilder markers must stay on one line.
+      - path: ^api/
+        linters:
+          - lll
       # `json:",inline"` is a Kubernetes convention.
       - path: ^api/
         linters:
@@ -91,6 +97,9 @@ linters:
       - path: _test\.go
         linters:
           - mnd
+          - goconst
+          # Tests share one API server, which takes seconds to start.
+          - gochecknoglobals
       - path: _test\.go
         linters:
           - revive
@@ -104,6 +113,7 @@ linters:
         main:
           allow:
             - $gostd
+            - github.com/google/go-cmp
             - github.com/vladzabolotnyi/tyk-sre-home-task
             - k8s.io
             - sigs.k8s.io

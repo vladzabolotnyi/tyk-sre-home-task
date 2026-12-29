@@ -1,0 +1,313 @@
+package controller
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/envtest"
+	policyv1beta1 "sigs.k8s.io/network-policy-api/apis/v1beta1"
+
+	srev1alpha1 "github.com/vladzabolotnyi/tyk-sre-home-task/api/v1alpha1"
+)
+
+const policyCRDFile = "policy.networking.k8s.io_clusternetworkpolicies.yaml"
+
+var testClient client.Client
+
+func TestMain(m *testing.M) {
+	code, err := runWithAPIServer(m)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+
+	os.Exit(code)
+}
+
+func runWithAPIServer(m *testing.M) (int, error) {
+	policyAPI, err := exec.CommandContext(
+		context.Background(), "go", "list", "-m", "-f", "{{.Dir}}", "sigs.k8s.io/network-policy-api",
+	).Output()
+	if err != nil {
+		return 0, fmt.Errorf("find policy CRD: %w", err)
+	}
+
+	scheme := runtime.NewScheme()
+
+	err = errors.Join(clientgoscheme.AddToScheme(scheme), policyv1beta1.Install(scheme), srev1alpha1.AddToScheme(scheme))
+	if err != nil {
+		return 0, fmt.Errorf("build scheme: %w", err)
+	}
+
+	env := &envtest.Environment{
+		CRDDirectoryPaths: []string{
+			"../../config/crd/bases",
+			filepath.Join(strings.TrimSpace(string(policyAPI)), "config", "crd", "standard", policyCRDFile),
+		},
+		ErrorIfCRDPathMissing: true,
+	}
+
+	cfg, err := env.Start()
+	if err != nil {
+		return 0, fmt.Errorf("start API server (run the tests with `make test`): %w", err)
+	}
+
+	testClient, err = client.New(cfg, client.Options{Scheme: scheme})
+	if err != nil {
+		return 0, errors.Join(fmt.Errorf("create client: %w", err), env.Stop())
+	}
+
+	return m.Run(), env.Stop()
+}
+
+func TestReconcileCreatesOwnedPolicy(t *testing.T) {
+	t.Parallel()
+
+	isolation := createIsolation(t)
+	createPod(t, isolation.Spec.A.Namespace, "gateway")
+	createPod(t, isolation.Spec.B.Namespace, "dashboard")
+	createPod(t, isolation.Spec.B.Namespace, "reports")
+
+	mustReconcile(t, isolation)
+
+	policy := getPolicy(t, isolation.Name)
+	if !metav1.IsControlledBy(policy, isolation) {
+		t.Error("policy is not owned by the isolation, so deleting the isolation would leave it behind")
+	}
+
+	mustGet(t, isolation)
+
+	if isolation.Status.PodsA != 1 || isolation.Status.PodsB != 1 {
+		t.Errorf("pods matched = %d and %d, want 1 and 1", isolation.Status.PodsA, isolation.Status.PodsB)
+	}
+
+	for _, condition := range []string{srev1alpha1.ConditionPolicyApplied, srev1alpha1.ConditionPodsMatched} {
+		if !meta.IsStatusConditionTrue(isolation.Status.Conditions, condition) {
+			t.Errorf("condition %s is not true: %+v", condition, isolation.Status.Conditions)
+		}
+	}
+}
+
+func TestReconcileTwiceChangesNothing(t *testing.T) {
+	t.Parallel()
+
+	isolation := createIsolation(t)
+
+	mustReconcile(t, isolation)
+	mustGet(t, isolation)
+
+	policyBefore, isolationBefore := getPolicy(t, isolation.Name).ResourceVersion, isolation.ResourceVersion
+
+	mustReconcile(t, isolation)
+	mustGet(t, isolation)
+
+	if after := getPolicy(t, isolation.Name).ResourceVersion; after != policyBefore {
+		t.Errorf("policy was rewritten: version %s became %s", policyBefore, after)
+	}
+
+	if isolation.ResourceVersion != isolationBefore {
+		t.Errorf("isolation was rewritten: version %s became %s", isolationBefore, isolation.ResourceVersion)
+	}
+}
+
+func TestReconcileRepairsPolicy(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]func(*testing.T, *policyv1beta1.ClusterNetworkPolicy){
+		"weakened": func(t *testing.T, policy *policyv1beta1.ClusterNetworkPolicy) {
+			t.Helper()
+
+			policy.Spec.Egress = nil
+			must(t, testClient.Update(t.Context(), policy))
+		},
+		"deleted": func(t *testing.T, policy *policyv1beta1.ClusterNetworkPolicy) {
+			t.Helper()
+			must(t, testClient.Delete(t.Context(), policy))
+		},
+	}
+
+	for name, damage := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			isolation := createIsolation(t)
+			mustReconcile(t, isolation)
+			damage(t, getPolicy(t, isolation.Name))
+			mustReconcile(t, isolation)
+
+			if got := len(getPolicy(t, isolation.Name).Spec.Egress); got != 1 {
+				t.Errorf("egress rules after repair = %d, want 1", got)
+			}
+		})
+	}
+}
+
+func TestReconcileLeavesForeignPolicyAlone(t *testing.T) {
+	t.Parallel()
+
+	isolation := createIsolation(t)
+	foreign := buildPolicy(isolation)
+	foreign.Spec.Priority = 500
+	must(t, testClient.Create(t.Context(), foreign))
+
+	if err := reconcile(t, isolation); !errors.Is(err, errPolicyNotOurs) {
+		t.Errorf("error = %v, want %v", err, errPolicyNotOurs)
+	}
+
+	if got := getPolicy(t, isolation.Name).Spec.Priority; got != 500 {
+		t.Errorf("foreign policy was changed: priority = %d, want 500", got)
+	}
+
+	mustGet(t, isolation)
+
+	condition := meta.FindStatusCondition(isolation.Status.Conditions, srev1alpha1.ConditionPolicyApplied)
+	if condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != "PolicyNameTaken" {
+		t.Errorf("condition = %+v, want False with reason PolicyNameTaken", condition)
+	}
+}
+
+func TestReconcileReportsSelectorThatMatchesNothing(t *testing.T) {
+	t.Parallel()
+
+	isolation := createIsolation(t)
+	createPod(t, isolation.Spec.A.Namespace, "gateway")
+
+	mustReconcile(t, isolation)
+	mustGet(t, isolation)
+
+	if !meta.IsStatusConditionFalse(isolation.Status.Conditions, srev1alpha1.ConditionPodsMatched) {
+		t.Errorf("PodsMatched should be false when side B has no pods: %+v", isolation.Status.Conditions)
+	}
+}
+
+func TestReconcileDoesNotRestorePolicyDuringDeletion(t *testing.T) {
+	t.Parallel()
+
+	isolation := createIsolation(t)
+	mustReconcile(t, isolation)
+
+	must(t, testClient.Delete(t.Context(), isolation, client.PropagationPolicy(metav1.DeletePropagationForeground)))
+	must(t, testClient.Delete(t.Context(), getPolicy(t, isolation.Name)))
+	mustReconcile(t, isolation)
+
+	err := testClient.Get(t.Context(), client.ObjectKeyFromObject(isolation), &policyv1beta1.ClusterNetworkPolicy{})
+	if !apierrors.IsNotFound(err) {
+		t.Errorf("policy came back while its isolation was being deleted: %v", err)
+	}
+}
+
+func TestAPIServerRejectsUnsafeSpecs(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]func(*srev1alpha1.WorkloadIsolationSpec){
+		"empty selector":    func(spec *srev1alpha1.WorkloadIsolationSpec) { spec.A.Selector = metav1.LabelSelector{} },
+		"missing namespace": func(spec *srev1alpha1.WorkloadIsolationSpec) { spec.B.Namespace = "" },
+	}
+
+	for name, damage := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			isolation := gatewayFromDashboard()
+			damage(&isolation.Spec)
+
+			if err := testClient.Create(t.Context(), isolation, client.DryRunAll); !apierrors.IsInvalid(err) {
+				t.Errorf("error = %v, want the request to be rejected as invalid", err)
+			}
+		})
+	}
+}
+
+func TestAPIServerRejectsEditingActiveIsolation(t *testing.T) {
+	t.Parallel()
+
+	isolation := createIsolation(t)
+	isolation.Spec.B.Namespace = "somewhere-else"
+
+	if err := testClient.Update(t.Context(), isolation); !apierrors.IsInvalid(err) {
+		t.Errorf("error = %v, want the edit to be rejected as invalid", err)
+	}
+}
+
+func createIsolation(t *testing.T) *srev1alpha1.WorkloadIsolation {
+	t.Helper()
+
+	isolation := gatewayFromDashboard()
+	isolation.Name = ""
+	isolation.GenerateName = "isolation-"
+	isolation.Spec.A.Namespace = createNamespace(t)
+	isolation.Spec.B.Namespace = createNamespace(t)
+	must(t, testClient.Create(t.Context(), isolation))
+
+	return isolation
+}
+
+func createNamespace(t *testing.T) string {
+	t.Helper()
+
+	namespace := &corev1.Namespace{GenerateName: "tenant-"}
+	must(t, testClient.Create(t.Context(), namespace))
+
+	return namespace.Name
+}
+
+func createPod(t *testing.T, namespace, app string) {
+	t.Helper()
+
+	must(t, testClient.Create(t.Context(), &corev1.Pod{
+		Name:      app,
+		Namespace: namespace,
+		Labels:    map[string]string{"app": app},
+		Spec:      corev1.PodSpec{Containers: []corev1.Container{{Name: app, Image: "unused"}}},
+	}))
+}
+
+func getPolicy(t *testing.T, name string) *policyv1beta1.ClusterNetworkPolicy {
+	t.Helper()
+
+	policy := &policyv1beta1.ClusterNetworkPolicy{}
+	must(t, testClient.Get(t.Context(), client.ObjectKey{Name: name}, policy))
+
+	return policy
+}
+
+func reconcile(t *testing.T, isolation *srev1alpha1.WorkloadIsolation) error {
+	t.Helper()
+
+	reconciler := &WorkloadIsolationReconciler{Client: testClient}
+	_, err := reconciler.Reconcile(context.WithoutCancel(t.Context()), ctrl.Request{Name: isolation.Name})
+
+	return err
+}
+
+func mustReconcile(t *testing.T, isolation *srev1alpha1.WorkloadIsolation) {
+	t.Helper()
+	must(t, reconcile(t, isolation))
+}
+
+func mustGet(t *testing.T, isolation *srev1alpha1.WorkloadIsolation) {
+	t.Helper()
+	must(t, testClient.Get(t.Context(), client.ObjectKeyFromObject(isolation), isolation))
+}
+
+func must(t *testing.T, err error) {
+	t.Helper()
+
+	if err != nil {
+		t.Fatal(err)
+	}
+}

@@ -1,0 +1,15 @@
+apiVersion: sre.tyk.io/v1alpha1
+kind: WorkloadIsolation
+metadata:
+  name: contain-gateway
+spec:
+  a:
+    namespace: tenant-a
+    selector:
+      matchLabels:
+        app: gateway
+  b:
+    namespace: tenant-b
+    selector:
+      matchLabels:
+        app: dashboard

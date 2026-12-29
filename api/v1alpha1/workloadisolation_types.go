@@ -5,11 +5,47 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
+const (
+	// ConditionPolicyApplied reports whether the deny policy exists, not whether traffic is blocked.
+	ConditionPolicyApplied = "PolicyApplied"
+
+	// ConditionPodsMatched reports whether both selectors match at least one pod.
+	ConditionPodsMatched = "PodsMatched"
+)
+
 // WorkloadIsolationSpec says which two workloads must not exchange traffic.
-type WorkloadIsolationSpec struct{}
+// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="spec is immutable: create a new WorkloadIsolation instead"
+type WorkloadIsolationSpec struct {
+	// +required
+	A WorkloadSelector `json:"a"`
+
+	// +required
+	B WorkloadSelector `json:"b"`
+}
+
+// WorkloadSelector picks pods by label within a single namespace.
+type WorkloadSelector struct {
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	Namespace string `json:"namespace"`
+
+	// Selector must not be empty, because Kubernetes reads an empty selector as "every pod".
+	// +required
+	// +kubebuilder:validation:XValidation:rule="(has(self.matchLabels) && size(self.matchLabels) > 0) || (has(self.matchExpressions) && size(self.matchExpressions) > 0)",message="selector must not be empty: it would match every pod in the namespace"
+	Selector metav1.LabelSelector `json:"selector"`
+}
 
 // WorkloadIsolationStatus is what the controller last observed.
 type WorkloadIsolationStatus struct {
+	// PodsA is how many pods side A matched at the last check.
+	// +optional
+	PodsA int32 `json:"podsA"`
+
+	// PodsB is how many pods side B matched at the last check.
+	// +optional
+	PodsB int32 `json:"podsB"`
+
 	// +listType=map
 	// +listMapKey=type
 	// +optional
@@ -19,6 +55,10 @@ type WorkloadIsolationStatus struct {
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:scope=Cluster
+// +kubebuilder:printcolumn:name="Policy Applied",type=string,JSONPath=`.status.conditions[?(@.type=="PolicyApplied")].status`
+// +kubebuilder:printcolumn:name="Pods A",type=integer,JSONPath=`.status.podsA`
+// +kubebuilder:printcolumn:name="Pods B",type=integer,JSONPath=`.status.podsB`
+// +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 
 // WorkloadIsolation blocks traffic between two workloads for as long as it exists.
 type WorkloadIsolation struct {
