@@ -141,14 +141,14 @@ survive restarts, and `status` shows the outcome. It also limits what an SRE nee
 `ClusterNetworkPolicy` directly means being able to block or allow anything in the cluster.
 
 **controller-runtime.** It provides the watch, retry and leader election code. The project started from
-Kubebuilder's scaffold, without the webhooks, certificates and metrics it does not use.
+Kubebuilder's scaffold, without the webhooks and certificates it does not use.
 
 **Refuse or warn.** A request that is wrong by itself is refused: empty selectors, unknown operators, identical
 sides, protected namespaces. A label the API server cannot check is reported as `POLICY APPLIED: False`. Anything that depends on the cluster right now is a warning in `status`, because it
 can change a minute later and should not stop an SRE containing an incident.
 
-**Never touched.** `kube-system`, `kube-public`, `kube-node-lease` and the tool's own namespace. Add more in
-`config/admission/protected_namespaces.yaml`, or `protectedNamespaces` in the chart.
+**Never touched.** `kube-system`, `kube-public`, `kube-node-lease` and the tool's own namespace. An admission
+policy refuses requests for them, both new ones and a preview that is switched to apply. Add more in `config/admission/protected_namespaces.yaml`, or `protectedNamespaces` in the chart.
 
 **What counts as hardened.** Only missing settings are added; explicit ones are never overridden.
 
@@ -156,7 +156,7 @@ can change a minute later and should not stop an SRE containing an incident.
 |---|---|
 | `allowPrivilegeEscalation: false`, `seccompProfile: RuntimeDefault` | Adds it |
 | `runAsNonRoot: true`, drop all capabilities | Adds it only if a non-root user is already declared. Otherwise the app may run as root and fail to start, so it is reported. |
-| `readOnlyRootFilesystem`, privileged containers, other explicit choices | Reports it |
+| `readOnlyRootFilesystem`, privileged containers, added capabilities, access to the node, other explicit choices | Reports it |
 
 **Default resources.** Requests of `100m` CPU and `128Mi`, limits of `500m` and `512Mi`, all overridable in
 the request. These are starting points, not measurements, which is why preview comes first. If a container
@@ -178,9 +178,12 @@ isolations would be worse. The endpoint is plain HTTP without a login, as it onl
 real clusters. `make generate` copies the CRDs and permissions into the chart, and a test fails if the two would
 install anything different.
 
+**One request at a time per workload.** Two requests changing the same app would both list the same settings, and
+undoing one would remove the other's. The second waits, then finds nothing left to do.
+
 **Workload types.** Deployments, StatefulSets and DaemonSets are patched, because they replace their pods
-after a change. CronJobs, Jobs, standalone ReplicaSets and Pods, and anything managed by another controller
-are only reported, with the reason.
+after a change. CronJobs, Jobs, standalone ReplicaSets and Pods, anything managed by another controller
+and anything without running pods are only reported, with the reason.
 
 ## Tests
 
@@ -225,14 +228,30 @@ as healthy until the moment it crashes.
 
 **Hardening**
 
+- A failed change can take an app fully down before the run stops: one that uses the `Recreate` strategy, or one
+  without a readiness probe that crashes after its old pods are gone.
+- Even with a readiness probe, a broken pod that is ready for a while can replace an old one before it crashes.
+  This cost one of two pods in 2 of our 30 test rollouts with too little memory. `minReadySeconds` makes this less
+  likely, but one of those pods ran for 19 seconds before it crashed. Preview lists all of these under `risks`.
+- An app that crashes later than 20 seconds after the change is still counted as healthy.
 - A failed StatefulSet rollout leaves one pod down until the change is undone *and* someone deletes the broken
   pod. With a single replica, the app is down.
 - Undo works only while the `WorkloadHardening` exists, because deleting it deletes the list of changes.
 - If someone deliberately sets the same value the tool added, undo cannot tell the difference and removes it.
 - Helm or GitOps may revert the change later. The fix belongs in their source too.
 - A namespace's `LimitRange` or `ResourceQuota` is not checked beforehand. If it blocks new pods, the rollout
-  fails and the run stops.
-- One request covers at most 500 workloads.
+  fails and the run stops. If a `LimitRange` already gives containers a default limit, ours replaces it and may be
+  lower.
+- One request covers at most 500 workloads, or fewer if they have very many containers.
+
+**Security**
+
+- **The tool's service account is powerful.** Kubernetes cannot limit patching to certain fields, so whoever gets
+  its token can change any Deployment in the cluster. Protect its namespace like `kube-system`.
+- Creating a `WorkloadHardening` shows workload names and weaknesses in any unprotected namespace, and Kubernetes
+  permissions cannot separate preview from apply. Give it only to people trusted with the whole cluster.
+- Any pod can read `/metrics`, so an attacker could notice that an isolation is active. Restrict it to your
+  monitoring system.
 
 ## With more time
 

@@ -34,6 +34,9 @@ const (
 	reasonCompleted  = "Completed"
 	reasonFailed     = "RolloutFailed"
 	reasonTooMany    = "TooManyWorkloads"
+
+	reasonPartial     = "CompletedWithSkips"
+	reasonNoWorkloads = "NoWorkloads"
 )
 
 var errRefused = errors.New("the API server refused the change")
@@ -46,12 +49,9 @@ func (r *WorkloadHardeningReconciler) apply(
 		return ctrl.Result{}, nil
 	}
 
-	if err := r.takeStep(ctx, request); err != nil {
+	// Saved even after an error, so that status shows what went wrong.
+	if err := errors.Join(r.takeStep(ctx, request), r.Status().Update(ctx, request)); err != nil {
 		return ctrl.Result{}, fmt.Errorf("apply hardening: %w", err)
-	}
-
-	if err := r.Status().Update(ctx, request); err != nil {
-		return ctrl.Result{}, fmt.Errorf("save progress: %w", err)
 	}
 
 	return ctrl.Result{RequeueAfter: rolloutCheckInterval}, nil
@@ -65,17 +65,98 @@ func (r *WorkloadHardeningReconciler) takeStep(
 		return r.queueWorkloads(ctx, request)
 	}
 
+	report := nextReport(request)
+	if report == nil {
+		finishApply(request)
+
+		return nil
+	}
+
+	if report.Result == srev1alpha1.ResultRollingOut {
+		return r.rollOut(ctx, request, report)
+	}
+
+	busy, err := r.isBusy(ctx, request, report)
+	if err != nil {
+		return err
+	}
+
+	if busy {
+		setApplied(request, metav1.ConditionFalse, reasonInProgress, waitingForOther(report))
+
+		return nil
+	}
+
+	setApplied(request, metav1.ConditionFalse, reasonInProgress, "Changing one workload at a time.")
+
+	return r.begin(ctx, request, report)
+}
+
+// Status can be edited by hand, so it must not lead to namespaces that were never requested.
+func nextReport(request *srev1alpha1.WorkloadHardening) *srev1alpha1.WorkloadReport {
+	for i := range request.Status.Workloads {
+		if report := &request.Status.Workloads[i]; !slices.Contains(request.Spec.Namespaces, report.Namespace) {
+			skip(report, "its namespace is not part of this request")
+		}
+	}
+
 	if current := firstWith(&request.Status, srev1alpha1.ResultRollingOut); current != nil {
-		return r.rollOut(ctx, request, current)
+		return current
 	}
 
-	if next := firstWith(&request.Status, srev1alpha1.ResultPending); next != nil {
-		return r.begin(ctx, request, next)
+	return firstWith(&request.Status, srev1alpha1.ResultPending)
+}
+
+// Two requests changing the same workload would both list the same settings as
+// theirs, and undoing one would remove the settings of the other.
+func (r *WorkloadHardeningReconciler) isBusy(
+	ctx context.Context, request *srev1alpha1.WorkloadHardening, report *srev1alpha1.WorkloadReport,
+) (bool, error) {
+	var requests srev1alpha1.WorkloadHardeningList
+	if err := r.Live.List(ctx, &requests); err != nil {
+		return false, fmt.Errorf("list other requests: %w", err)
 	}
 
-	setApplied(request, metav1.ConditionTrue, reasonCompleted, "Every change was applied and stayed healthy.")
+	return slices.ContainsFunc(requests.Items, func(other srev1alpha1.WorkloadHardening) bool {
+		return other.UID != request.UID && slices.ContainsFunc(other.Status.Workloads,
+			func(theirs srev1alpha1.WorkloadReport) bool {
+				return theirs.Result == srev1alpha1.ResultRollingOut &&
+					theirs.Kind == report.Kind && keyOf(&theirs) == keyOf(report)
+			})
+	}), nil
+}
 
-	return nil
+func waitingForOther(report *srev1alpha1.WorkloadReport) string {
+	return fmt.Sprintf("Waiting for another request that is changing %s %s.", report.Kind, keyOf(report))
+}
+
+func finishApply(request *srev1alpha1.WorkloadHardening) {
+	status := &request.Status
+	skipped := countWith(status, srev1alpha1.ResultSkipped)
+	summary := fmt.Sprintf("%d changed and stayed healthy, %d skipped, %d only reported, %d already compliant.",
+		countWith(status, srev1alpha1.ResultHealthy), skipped, status.ToReport, status.Compliant)
+
+	switch {
+	case status.ToPatch+status.ToReport+status.Compliant == 0:
+		setApplied(request, metav1.ConditionFalse, reasonNoWorkloads,
+			"Nothing was changed: no workload matches. Check the namespaces and the selector.")
+	case skipped > 0:
+		setApplied(request, metav1.ConditionFalse, reasonPartial, summary)
+	default:
+		setApplied(request, metav1.ConditionTrue, reasonCompleted, summary)
+	}
+}
+
+func countWith(status *srev1alpha1.WorkloadHardeningStatus, result srev1alpha1.RolloutResult) int {
+	count := 0
+
+	for i := range status.Workloads {
+		if status.Workloads[i].Result == result {
+			count++
+		}
+	}
+
+	return count
 }
 
 func (r *WorkloadHardeningReconciler) queueWorkloads(
@@ -85,9 +166,9 @@ func (r *WorkloadHardeningReconciler) queueWorkloads(
 		return err
 	}
 
-	if request.Status.ToPatch+request.Status.ToReport > maxReportedWorkloads {
+	if request.Status.ToPatch+request.Status.ToReport > int64(len(request.Status.Workloads)) {
 		setApplied(request, metav1.ConditionFalse, reasonTooMany,
-			fmt.Sprintf("Nothing was changed: one request can cover at most %d workloads.", maxReportedWorkloads))
+			"Nothing was changed: too many workloads for one request. Use fewer namespaces or a selector.")
 
 		return nil
 	}
@@ -120,12 +201,16 @@ func (r *WorkloadHardeningReconciler) begin(
 	}
 
 	plan := hardening.Harden(target.pod, &request.Spec.Defaults)
+	planned := *report
+	planned.Changes, planned.Findings = plan.Changes, plan.Findings
 
 	switch {
 	case target.blocked != "":
 		skip(report, target.blocked)
 	case len(plan.Changes) == 0:
 		skip(report, "nothing was missing any more")
+	case sizeOf(&planned) > maxWorkloadBytes:
+		skip(report, tooLargeToList)
 	case !isRolledOut(target.object):
 		skip(report, "it was not healthy before the change")
 	default:
@@ -202,7 +287,7 @@ func (r *WorkloadHardeningReconciler) watch(
 	case stable:
 		report.Result = srev1alpha1.ResultHealthy
 	case report.HealthySince == nil && r.timedOut(request, report):
-		stop(request, report, notHealthy(request, pods))
+		stop(request, report, notHealthy(request, target, pods))
 	default:
 	}
 
@@ -225,8 +310,8 @@ func (r *WorkloadHardeningReconciler) isStable(
 	return r.Now().Sub(report.HealthySince.Time) >= healthyFor
 }
 
-func notHealthy(request *srev1alpha1.WorkloadHardening, pods []corev1.Pod) string {
-	return fmt.Sprintf("not healthy after %ds%s", request.Spec.RolloutTimeoutSeconds, waitingReason(pods))
+func notHealthy(request *srev1alpha1.WorkloadHardening, target *workload, pods []corev1.Pod) string {
+	return fmt.Sprintf("not healthy after %ds%s", request.Spec.RolloutTimeoutSeconds, problemWith(target, pods))
 }
 
 func (r *WorkloadHardeningReconciler) timedOut(

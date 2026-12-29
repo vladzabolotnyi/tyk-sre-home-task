@@ -1,6 +1,7 @@
 package hardening
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -163,6 +164,31 @@ func TestHardenKeepsResourcesConsistent(t *testing.T) {
 				t.Errorf("resources (-want +got):\n%s", diff)
 			}
 		})
+	}
+}
+
+func TestHardenReportsAccessToNode(t *testing.T) {
+	t.Parallel()
+
+	pod := &corev1.PodSpec{
+		HostPID: true, HostNetwork: true,
+		Volumes: []corev1.Volume{{HostPath: &corev1.HostPathVolumeSource{Path: "/"}}},
+		Containers: []corev1.Container{{
+			Name: "app",
+			SecurityContext: &corev1.SecurityContext{Capabilities: &corev1.Capabilities{
+				Drop: []corev1.Capability{dropAll}, Add: []corev1.Capability{"NET_BIND_SERVICE", "SYS_PTRACE"},
+			}},
+		}},
+	}
+
+	findings := Harden(pod, defaults()).Findings
+	for _, want := range []string{
+		"pod: shares the node's processes", "pod: shares the node's network",
+		"pod: mounts / from the node", "app: adds capabilities: SYS_PTRACE",
+	} {
+		if !slices.Contains(findings, want) {
+			t.Errorf("findings = %q, want %q", findings, want)
+		}
 	}
 }
 

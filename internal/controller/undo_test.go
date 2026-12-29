@@ -21,7 +21,7 @@ func TestUndoRestoresOneWorkloadAtATime(t *testing.T) {
 	run.applyTo("first", "second")
 
 	run.switchToUndo()
-	run.steps(2)
+	run.steps(3)
 	run.wantUntouched("first")
 	run.wantHardened("second")
 
@@ -31,7 +31,7 @@ func TestUndoRestoresOneWorkloadAtATime(t *testing.T) {
 	run.becomeHealthy("first")
 	run.waitUntilTrusted()
 	run.wantResult("first", srev1alpha1.ResultUndone)
-	run.steps(1)
+	run.steps(2)
 	run.wantUntouched("second")
 
 	run.becomeHealthy("second")
@@ -57,7 +57,7 @@ func TestUndoStartsWithAppThatBroke(t *testing.T) {
 	run.wantResult("b-broken", srev1alpha1.ResultFailed)
 
 	run.switchToUndo()
-	run.steps(2)
+	run.steps(3)
 	run.wantUntouched("b-broken")
 	run.wantHardened("a-fine")
 	run.wantResult("c-untouched", srev1alpha1.ResultSkipped)
@@ -69,7 +69,7 @@ func TestUndoWaitsForUnhealthyAppInsteadOfGivingUp(t *testing.T) {
 	run := startRun(t, "first", "second")
 	run.applyTo("first", "second")
 	run.switchToUndo()
-	run.steps(2)
+	run.steps(3)
 	run.clock = run.clock.Add(time.Hour)
 	run.steps(3)
 	run.wantUndone(reasonStuck)
@@ -77,7 +77,7 @@ func TestUndoWaitsForUnhealthyAppInsteadOfGivingUp(t *testing.T) {
 
 	run.becomeHealthy("first")
 	run.waitUntilTrusted()
-	run.steps(1)
+	run.steps(2)
 	run.wantUndone(reasonInProgress)
 	run.wantUntouched("second")
 }
@@ -90,7 +90,7 @@ func TestUndoInterruptsRunningApply(t *testing.T) {
 	run.wantHardened("first")
 
 	run.switchToUndo()
-	run.steps(2)
+	run.steps(3)
 	run.wantUntouched("first")
 	run.wantUntouched("second")
 	run.wantResult("second", srev1alpha1.ResultSkipped)
@@ -107,13 +107,32 @@ func TestUndoKeepsLaterEdits(t *testing.T) {
 	must(t, testClient.Update(t.Context(), tuned))
 
 	run.switchToUndo()
-	run.steps(2)
+	run.steps(3)
 	run.wantUntouched("tuned")
 
 	limits := run.deployment("tuned").Spec.Template.Spec.Containers[0].Resources.Limits
 	if got := limits.Memory().String(); got != "2Gi" {
 		t.Errorf("memory limit = %s, want the later edit 2Gi", got)
 	}
+}
+
+func TestUndoRestoresPausedAppAndWaitsForIt(t *testing.T) {
+	t.Parallel()
+
+	run := startRun(t, "paused")
+	run.applyTo("paused")
+
+	paused := run.deployment("paused")
+	paused.Spec.Paused = true
+	must(t, testClient.Update(t.Context(), paused))
+
+	run.switchToUndo()
+	run.steps(3)
+	run.wantUntouched("paused")
+
+	run.clock = run.clock.Add(time.Hour)
+	run.steps(1)
+	run.wantUndone(reasonStuck)
 }
 
 func TestApplyRecordsNewChangesBeforeMakingThem(t *testing.T) {
@@ -133,7 +152,7 @@ func TestApplyRecordsNewChangesBeforeMakingThem(t *testing.T) {
 	run.wantHardened("growing")
 
 	run.switchToUndo()
-	run.steps(2)
+	run.steps(3)
 
 	if sidecar := run.deployment("growing").Spec.Template.Spec.Containers[1]; sidecar.SecurityContext != nil {
 		t.Errorf("sidecar security context = %+v, want it undone", sidecar.SecurityContext)

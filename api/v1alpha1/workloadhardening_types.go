@@ -81,6 +81,7 @@ type WorkloadHardeningSpec struct {
 
 	// Selector narrows the workloads by their pod labels, and covers all of them when left out.
 	// +optional
+	// +kubebuilder:validation:XValidation:rule="!has(self.matchExpressions) || self.matchExpressions.all(e, e.operator in ['In', 'NotIn', 'Exists', 'DoesNotExist'])",message="operator must be In, NotIn, Exists or DoesNotExist"
 	Selector *metav1.LabelSelector `json:"selector,omitempty"`
 
 	// +optional
@@ -105,18 +106,22 @@ type WorkloadHardeningSpec struct {
 type ResourceDefaults struct {
 	// +optional
 	// +kubebuilder:default="100m"
+	// +kubebuilder:validation:XValidation:rule="quantity(string(self)).isGreaterThan(quantity('0'))",message="must be more than zero"
 	CPURequest resource.Quantity `json:"cpuRequest,omitzero"`
 
 	// +optional
 	// +kubebuilder:default="500m"
+	// +kubebuilder:validation:XValidation:rule="quantity(string(self)).isGreaterThan(quantity('0'))",message="must be more than zero"
 	CPULimit resource.Quantity `json:"cpuLimit,omitzero"`
 
 	// +optional
 	// +kubebuilder:default="128Mi"
+	// +kubebuilder:validation:XValidation:rule="quantity(string(self)).isGreaterThan(quantity('0'))",message="must be more than zero"
 	MemoryRequest resource.Quantity `json:"memoryRequest,omitzero"`
 
 	// +optional
 	// +kubebuilder:default="512Mi"
+	// +kubebuilder:validation:XValidation:rule="quantity(string(self)).isGreaterThan(quantity('0'))",message="must be more than zero"
 	MemoryLimit resource.Quantity `json:"memoryLimit,omitzero"`
 }
 
@@ -165,6 +170,11 @@ type WorkloadReport struct {
 	// +optional
 	// +listType=atomic
 	Findings []string `json:"findings,omitempty"`
+
+	// Risks are what could go wrong while the changes roll out.
+	// +optional
+	// +listType=atomic
+	Risks []string `json:"risks,omitempty"`
 
 	// Result is only set when mode is Apply or Undo.
 	// +optional

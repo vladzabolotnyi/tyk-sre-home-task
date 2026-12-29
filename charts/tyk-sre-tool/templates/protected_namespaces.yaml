@@ -10,12 +10,19 @@ spec:
     resourceRules:
       - apiGroups: ["sre.tyk.io"]
         apiVersions: ["*"]
-        operations: ["CREATE"]
+        operations: ["CREATE", "UPDATE"]
         resources: ["workloadisolations", "workloadhardenings"]
+  matchConditions:
+    # Everything else stays allowed, so that an existing request can always be undone or deleted.
+    - name: new-or-switched-to-apply
+      expression: >-
+        request.operation == 'CREATE'
+        || (request.resource.resource == 'workloadhardenings'
+        && object.spec.mode == 'Apply' && oldObject.spec.mode != 'Apply')
   variables:
     - name: protected
       expression: >-
-        ['{{ append .Values.protectedNamespaces .Release.Namespace | uniq | join "', '" }}']
+        ['kube-system', 'kube-public', 'kube-node-lease', '{{ prepend .Values.protectedNamespaces .Release.Namespace | uniq | join "', '" }}']
     - name: requested
       expression: >-
         request.resource.resource == 'workloadhardenings'

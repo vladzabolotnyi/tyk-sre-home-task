@@ -25,7 +25,11 @@ check() { # description command...
   if "$@"; then echo "  PASS  $what"; else echo "  FAIL  $what"; failures=$((failures + 1)); fi
 }
 
-app() { # kind name namespace securityContext
+serve='["/agnhost", "netexec", "--http-port=8080"]'
+# Like an app that needs extra privileges: it exits as soon as hardening takes them away.
+serve_unless_hardened='["sh", "-c", "! grep -q NoNewPrivs:.1 /proc/self/status && exec /agnhost netexec --http-port=8080"]'
+
+app() { # kind name namespace securityContext [command]
   cat <<YAML
 apiVersion: apps/v1
 kind: $1
@@ -41,7 +45,7 @@ spec:
       containers:
         - name: app
           image: registry.k8s.io/e2e-test-images/agnhost:2.53
-          args: ["netexec", "--http-port=8080"]
+          command: ${5:-$serve}
           readinessProbe: {httpGet: {path: /healthz, port: 8080}, periodSeconds: 1}
 ---
 YAML
@@ -66,19 +70,19 @@ for ns in verify-good verify-bad; do k create ns "$ns" --dry-run=client -o yaml 
 {
   app Deployment runs-as-root verify-good '{}'
   app StatefulSet runs-as-user verify-good '{runAsUser: 1000}'
-  app Deployment a-too-hungry verify-bad '{}'
+  app Deployment a-breaks verify-bad '{}' "$serve_unless_hardened"
   app Deployment b-next verify-bad '{}'
 } | k apply -f - >/dev/null
-for w in good/deploy/runs-as-root good/sts/runs-as-user bad/deploy/a-too-hungry bad/deploy/b-next; do
+for w in good/deploy/runs-as-root good/sts/runs-as-user bad/deploy/a-breaks bad/deploy/b-next; do
   k -n "verify-${w%%/*}" rollout status "${w#*/}" --timeout=90s >/dev/null
 done
 good_before=$(templates verify-good)
 bad_before=$(templates verify-bad)
 before=$(field verify-bad deploy/b-next '{.metadata.generation}')
 
-# Both runs work side by side. The bad one gives apps far too little memory to start.
+# Both runs work side by side.
 request verify-good "" | k apply -f - >/dev/null
-request verify-bad 'rolloutTimeoutSeconds: 30, defaults: {memoryRequest: 4Mi, memoryLimit: 6Mi}' | k apply -f - >/dev/null
+request verify-bad 'rolloutTimeoutSeconds: 30' | k apply -f - >/dev/null
 finished verify-bad || true
 finished verify-good || true
 
@@ -91,9 +95,9 @@ check "the app that may need root did not" [ -z "$(field verify-good deploy/runs
 
 step "2. A change that breaks an app stops the run"
 check "run stopped" [ "$(outcome verify-bad)" = RolloutFailed ]
-check "a-too-hungry is $(result verify-bad a-too-hungry)" [ "$(result verify-bad a-too-hungry)" = Failed ]
+check "a-breaks is $(result verify-bad a-breaks)" [ "$(result verify-bad a-breaks)" = Failed ]
 check "the next app was left alone" [ "$(field verify-bad deploy/b-next '{.metadata.generation}')" = "$before" ]
-check "both old pods of the broken app still serve" [ "$(field verify-bad deploy/a-too-hungry '{.status.availableReplicas}')" = 2 ]
+check "both old pods of the broken app still serve" [ "$(field verify-bad deploy/a-breaks '{.status.availableReplicas}')" = 2 ]
 echo "  status says: $(k get workloadhardening verify-bad -o jsonpath='{.status.conditions[?(@.type=="Applied")].message}')"
 
 check "the failure shows up in the metrics" grep -qE 'state="RolloutFailed"} [1-9]' <<<"$(./metrics.sh)"

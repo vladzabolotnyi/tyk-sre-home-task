@@ -4,6 +4,7 @@ package hardening
 import (
 	"fmt"
 	"slices"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -44,6 +45,7 @@ func Harden(pod *corev1.PodSpec, defaults *srev1alpha1.ResourceDefaults) Plan {
 		work.finding(wholePod, "sets resources for the whole pod, so container resources were not checked")
 	}
 
+	work.nodeAccess()
 	work.seccomp()
 
 	for i := range pod.InitContainers {
@@ -69,6 +71,24 @@ func (h *hardener) change(where, setting string) {
 
 func (h *hardener) finding(where, problem string) {
 	h.plan.Findings = append(h.plan.Findings, describe(where, problem))
+}
+
+func (h *hardener) nodeAccess() {
+	for shared, isShared := range map[string]bool{
+		"network": h.pod.HostNetwork, "processes": h.pod.HostPID, "IPC": h.pod.HostIPC,
+	} {
+		if isShared {
+			h.finding(wholePod, "shares the node's "+shared)
+		}
+	}
+
+	for i := range h.pod.Volumes {
+		if source := h.pod.Volumes[i].HostPath; source != nil {
+			h.finding(wholePod, "mounts "+source.Path+" from the node")
+		}
+	}
+
+	slices.Sort(h.plan.Findings)
 }
 
 func (h *hardener) seccomp() {
@@ -142,6 +162,7 @@ func (h *hardener) security(container *corev1.Container) {
 
 	h.privilegeEscalation(container)
 	h.nonRoot(container)
+	h.addedCapabilities(container)
 	h.capabilities(container)
 
 	if !ptr.Deref(container.SecurityContext.ReadOnlyRootFilesystem, false) {
@@ -169,9 +190,30 @@ func (h *hardener) nonRoot(container *corev1.Container) {
 	case h.declaresNonRootUser(container) && required == nil:
 		container.SecurityContext.RunAsNonRoot = new(true)
 		h.change(container.Name, nonRoot)
+	case required != nil:
+		h.finding(container.Name, "explicitly allows running as root")
 	default:
 		h.finding(container.Name,
 			"may run as root: no non-root user is declared, so runAsNonRoot could stop it from starting")
+	}
+}
+
+func (h *hardener) addedCapabilities(container *corev1.Container) {
+	if container.SecurityContext.Capabilities == nil {
+		return
+	}
+
+	var added []string
+
+	for _, capability := range container.SecurityContext.Capabilities.Add {
+		// Kubernetes' strictest profile allows this one.
+		if capability != "NET_BIND_SERVICE" {
+			added = append(added, string(capability))
+		}
+	}
+
+	if len(added) > 0 {
+		h.finding(container.Name, "adds capabilities: "+strings.Join(added, ", "))
 	}
 }
 

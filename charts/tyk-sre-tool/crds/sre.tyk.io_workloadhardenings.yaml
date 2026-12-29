@@ -75,6 +75,9 @@ spec:
                     default: 500m
                     pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                     x-kubernetes-int-or-string: true
+                    x-kubernetes-validations:
+                    - message: must be more than zero
+                      rule: quantity(string(self)).isGreaterThan(quantity('0'))
                   cpuRequest:
                     anyOf:
                     - type: integer
@@ -82,6 +85,9 @@ spec:
                     default: 100m
                     pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                     x-kubernetes-int-or-string: true
+                    x-kubernetes-validations:
+                    - message: must be more than zero
+                      rule: quantity(string(self)).isGreaterThan(quantity('0'))
                   memoryLimit:
                     anyOf:
                     - type: integer
@@ -89,6 +95,9 @@ spec:
                     default: 512Mi
                     pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                     x-kubernetes-int-or-string: true
+                    x-kubernetes-validations:
+                    - message: must be more than zero
+                      rule: quantity(string(self)).isGreaterThan(quantity('0'))
                   memoryRequest:
                     anyOf:
                     - type: integer
@@ -96,6 +105,9 @@ spec:
                     default: 128Mi
                     pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                     x-kubernetes-int-or-string: true
+                    x-kubernetes-validations:
+                    - message: must be more than zero
+                      rule: quantity(string(self)).isGreaterThan(quantity('0'))
                 type: object
                 x-kubernetes-validations:
                 - message: cpuRequest must not exceed cpuLimit
@@ -177,6 +189,10 @@ spec:
                     type: object
                 type: object
                 x-kubernetes-map-type: atomic
+                x-kubernetes-validations:
+                - message: operator must be In, NotIn, Exists or DoesNotExist
+                  rule: '!has(self.matchExpressions) || self.matchExpressions.all(e,
+                    e.operator in [''In'', ''NotIn'', ''Exists'', ''DoesNotExist''])'
             required:
             - namespaces
             type: object
@@ -308,6 +324,13 @@ spec:
                     result:
                       description: Result is only set when mode is Apply or Undo.
                       type: string
+                    risks:
+                      description: Risks are what could go wrong while the changes
+                        roll out.
+                      items:
+                        type: string
+                      type: array
+                      x-kubernetes-list-type: atomic
                     startedAt:
                       description: StartedAt is when the tool began to change this
                         workload.

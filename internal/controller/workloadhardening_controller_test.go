@@ -1,6 +1,8 @@
 package controller
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -41,7 +43,27 @@ func TestPreviewReportsWithoutChangingWorkloads(t *testing.T) {
 func TestPreviewOnlyReportsWorkloadsItCannotSafelyPatch(t *testing.T) {
 	t.Parallel()
 
-	tests := map[string]func(namespace string) client.Object{
+	for name, build := range unpatchableWorkloads() {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			namespace := createNamespace(t)
+			must(t, testClient.Create(t.Context(), build(namespace)))
+
+			status := preview(t, &srev1alpha1.WorkloadHardeningSpec{Namespaces: []string{namespace}})
+			if len(status.Workloads) != 1 {
+				t.Fatalf("workloads = %+v, want exactly one", status.Workloads)
+			}
+
+			if got := status.Workloads[0]; got.Action != srev1alpha1.ActionReport || got.Reason == "" {
+				t.Errorf("report = %+v, want action Report with a reason", got)
+			}
+		})
+	}
+}
+
+func unpatchableWorkloads() map[string]func(namespace string) client.Object {
+	return map[string]func(namespace string) client.Object{
 		"paused Deployment": func(namespace string) client.Object {
 			deployment := newDeployment(namespace, "target")
 			deployment.Spec.Paused = true
@@ -67,6 +89,12 @@ func TestPreviewOnlyReportsWorkloadsItCannotSafelyPatch(t *testing.T) {
 				},
 			}
 		},
+		"Deployment scaled to zero": func(namespace string) client.Object {
+			deployment := newDeployment(namespace, "target")
+			deployment.Spec.Replicas = new(int32(0))
+
+			return deployment
+		},
 		"CronJob": func(namespace string) client.Object {
 			template := newDeployment(namespace, "target").Spec.Template
 			template.Spec.RestartPolicy = corev1.RestartPolicyNever
@@ -80,23 +108,80 @@ func TestPreviewOnlyReportsWorkloadsItCannotSafelyPatch(t *testing.T) {
 			}
 		},
 	}
+}
 
-	for name, build := range tests {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
+func TestPreviewReportsPodWithFakeOwner(t *testing.T) {
+	t.Parallel()
 
-			namespace := createNamespace(t)
-			must(t, testClient.Create(t.Context(), build(namespace)))
+	namespace := createNamespace(t)
+	deployment := newDeployment(namespace, "web")
+	must(t, testClient.Create(t.Context(), deployment))
+	createPod(t, namespace, "hidden", func(pod *corev1.Pod) {
+		pod.OwnerReferences = []metav1.OwnerReference{
+			*metav1.NewControllerRef(deployment, appsv1.SchemeGroupVersion.WithKind(kindDeployment)),
+		}
+	})
 
-			status := preview(t, &srev1alpha1.WorkloadHardeningSpec{Namespaces: []string{namespace}})
-			if len(status.Workloads) != 1 {
-				t.Fatalf("workloads = %+v, want exactly one", status.Workloads)
-			}
+	status := preview(t, &srev1alpha1.WorkloadHardeningSpec{Namespaces: []string{namespace}})
+	if len(status.Workloads) != 2 {
+		t.Errorf("workloads = %+v, want the Deployment and the pod", status.Workloads)
+	}
+}
 
-			if got := status.Workloads[0]; got.Action != srev1alpha1.ActionReport || got.Reason == "" {
-				t.Errorf("report = %+v, want action Report with a reason", got)
-			}
-		})
+func TestPreviewCountsOwnedWorkloadsOnce(t *testing.T) {
+	t.Parallel()
+
+	namespace := createNamespace(t)
+	deployment := newDeployment(namespace, "web")
+	must(t, testClient.Create(t.Context(), deployment))
+	must(t, testClient.Create(t.Context(), &appsv1.ReplicaSet{
+		Name: "web-1", Namespace: namespace,
+		OwnerReferences: []metav1.OwnerReference{
+			*metav1.NewControllerRef(deployment, appsv1.SchemeGroupVersion.WithKind(kindDeployment)),
+		},
+		Spec: appsv1.ReplicaSetSpec{Selector: deployment.Spec.Selector, Template: deployment.Spec.Template},
+	}))
+
+	status := preview(t, &srev1alpha1.WorkloadHardeningSpec{Namespaces: []string{namespace}})
+	if len(status.Workloads) != 1 {
+		t.Errorf("workloads = %+v, want only the Deployment", status.Workloads)
+	}
+}
+
+func TestPreviewSurvivesHugeWorkloads(t *testing.T) {
+	t.Parallel()
+
+	namespace := createNamespace(t)
+	must(t, testClient.Create(t.Context(), newDeployment(namespace, "normal")))
+
+	for i := range 6 {
+		huge := newDeployment(namespace, fmt.Sprintf("huge-%d", i))
+		for j := range 400 {
+			huge.Spec.Template.Spec.Containers = append(huge.Spec.Template.Spec.Containers,
+				corev1.Container{Name: fmt.Sprintf("container-%d", j), Image: "unused"})
+		}
+
+		must(t, testClient.Create(t.Context(), huge))
+	}
+
+	status := preview(t, &srev1alpha1.WorkloadHardeningSpec{Namespaces: []string{namespace}})
+	if status.ToPatch != 1 || status.ToReport != 6 {
+		t.Errorf("to patch = %d, to report = %d, want 1 and 6", status.ToPatch, status.ToReport)
+	}
+}
+
+func TestPreviewWarnsWhenFailedChangeWouldStopApp(t *testing.T) {
+	t.Parallel()
+
+	namespace := createNamespace(t)
+	recreate := newDeployment(namespace, "recreate")
+	recreate.Spec.Strategy.Type = appsv1.RecreateDeploymentStrategyType
+	must(t, testClient.Create(t.Context(), recreate))
+
+	status := preview(t, &srev1alpha1.WorkloadHardeningSpec{Namespaces: []string{namespace}})
+	if risks := strings.Join(status.Workloads[0].Risks, " "); !strings.Contains(risks, "all pods stop at once") ||
+		!strings.Contains(risks, "no readiness probe") {
+		t.Errorf("risks = %q, want the strategy and the missing probe", risks)
 	}
 }
 
@@ -146,6 +231,18 @@ func TestAPIServerRejectsRequestAboveLimit(t *testing.T) {
 	})
 	if err := testClient.Create(t.Context(), request); !apierrors.IsInvalid(err) {
 		t.Errorf("error = %v, want a 1Gi request with the default 512Mi limit to be rejected", err)
+	}
+}
+
+func TestAPIServerRejectsNegativeDefaults(t *testing.T) {
+	t.Parallel()
+
+	request := newHardening(&srev1alpha1.WorkloadHardeningSpec{
+		Namespaces: []string{"any"},
+		Defaults:   srev1alpha1.ResourceDefaults{CPURequest: resource.MustParse("-1")},
+	})
+	if err := testClient.Create(t.Context(), request); !apierrors.IsInvalid(err) {
+		t.Errorf("error = %v, want a negative request to be rejected", err)
 	}
 }
 

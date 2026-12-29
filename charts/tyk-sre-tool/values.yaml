@@ -9,11 +9,8 @@ imagePullSecrets: []
 # With more than one, a standby takes over when the active one stops.
 replicas: 1
 
-# Requests that target these namespaces are refused, as well as the namespace the tool is installed in.
-protectedNamespaces:
-  - kube-system
-  - kube-public
-  - kube-node-lease
+# More namespaces to refuse requests for. The kube-* namespaces and the tool's own are always protected.
+protectedNamespaces: []
 
 metrics:
   port: 8080

@@ -253,6 +253,11 @@ func (in *WorkloadReport) DeepCopyInto(out *WorkloadReport) {
 		*out = make([]string, len(*in))
 		copy(*out, *in)
 	}
+	if in.Risks != nil {
+		in, out := &in.Risks, &out.Risks
+		*out = make([]string, len(*in))
+		copy(*out, *in)
+	}
 	if in.StartedAt != nil {
 		in, out := &in.StartedAt, &out.StartedAt
 		*out = (*in).DeepCopy()

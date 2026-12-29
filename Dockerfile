@@ -1,4 +1,4 @@
-FROM golang:1.27 AS builder
+FROM golang:1.27.5 AS builder
 WORKDIR /workspace
 # Dependencies first, so code changes do not download them again.
 COPY go.mod go.sum ./

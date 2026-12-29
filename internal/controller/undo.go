@@ -29,14 +29,16 @@ func (r *WorkloadHardeningReconciler) undo(
 		return ctrl.Result{}, nil
 	}
 
+	var stepErr error
+
 	if undone == nil {
 		queueUndo(request)
-	} else if err := r.takeUndoStep(ctx, request); err != nil {
-		return ctrl.Result{}, fmt.Errorf("undo hardening: %w", err)
+	} else {
+		stepErr = r.takeUndoStep(ctx, request)
 	}
 
-	if err := r.Status().Update(ctx, request); err != nil {
-		return ctrl.Result{}, fmt.Errorf("save progress: %w", err)
+	if err := errors.Join(stepErr, r.Status().Update(ctx, request)); err != nil {
+		return ctrl.Result{}, fmt.Errorf("undo hardening: %w", err)
 	}
 
 	return ctrl.Result{RequeueAfter: rolloutCheckInterval}, nil
@@ -90,27 +92,37 @@ func queueUndoOf(report *srev1alpha1.WorkloadReport) {
 func (r *WorkloadHardeningReconciler) takeUndoStep(
 	ctx context.Context, request *srev1alpha1.WorkloadHardening,
 ) error {
-	current := firstWith(&request.Status, srev1alpha1.ResultRollingOut)
-	if current == nil {
-		current = firstWith(&request.Status, srev1alpha1.ResultPending)
-	}
-
-	if current == nil {
+	report := nextReport(request)
+	if report == nil {
 		setApplied(request, metav1.ConditionFalse, reasonUndone, "The changes were undone.")
-		setUndone(request, metav1.ConditionTrue, reasonCompleted,
-			"Finished. Workloads marked Skipped were left as they are, for the reason given.")
+		setUndone(request, metav1.ConditionTrue, reasonCompleted, fmt.Sprintf(
+			"%d restored. Workloads marked Skipped were left as they are, for the reason given.",
+			countWith(&request.Status, srev1alpha1.ResultUndone)))
 
 		return nil
 	}
 
-	if current.Result == srev1alpha1.ResultPending {
-		current.Result = srev1alpha1.ResultRollingOut
-		current.StartedAt = new(metav1.NewTime(r.Now()))
-	}
-
 	setUndone(request, metav1.ConditionFalse, reasonInProgress, "Restoring one workload at a time.")
 
-	return r.restore(ctx, request, current)
+	if report.Result == srev1alpha1.ResultRollingOut {
+		return r.restore(ctx, request, report)
+	}
+
+	busy, err := r.isBusy(ctx, request, report)
+	if err != nil {
+		return err
+	}
+
+	if busy {
+		setUndone(request, metav1.ConditionFalse, reasonInProgress, waitingForOther(report))
+
+		return nil
+	}
+
+	report.Result = srev1alpha1.ResultRollingOut
+	report.StartedAt = new(metav1.NewTime(r.Now()))
+
+	return nil
 }
 
 func (r *WorkloadHardeningReconciler) restore(
@@ -132,10 +144,6 @@ func (r *WorkloadHardeningReconciler) restore(
 	switch removed := hardening.Undo(target.pod, report.Changes); {
 	case len(removed) == 0:
 		return r.watchRestored(ctx, request, report, &target)
-	case target.blocked != "":
-		skip(report, target.blocked)
-
-		return nil
 	case r.timedOut(request, report):
 		skip(report, "something keeps putting the settings back")
 
@@ -164,13 +172,18 @@ func (r *WorkloadHardeningReconciler) watchRestored(
 		return err
 	}
 
+	hint := ""
+	if target.blocked != "" {
+		hint = ", and " + target.blocked
+	}
+
 	switch stable := r.isStable(report, target, pods); {
 	case stable:
 		report.Result, report.Reason = srev1alpha1.ResultUndone, ""
 	case report.HealthySince == nil && r.timedOut(request, report):
 		setUndone(request, metav1.ConditionFalse, reasonStuck, fmt.Sprintf(
-			"Waiting for %s %s/%s: its changes were removed, but it is %s. The rest continues once it is healthy.",
-			report.Kind, report.Namespace, report.Name, notHealthy(request, pods)))
+			"Waiting for %s %s/%s: its changes were removed, but it is %s%s. The rest continues once it is healthy.",
+			report.Kind, report.Namespace, report.Name, notHealthy(request, target, pods), hint))
 	default:
 	}
 

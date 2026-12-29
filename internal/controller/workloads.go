@@ -10,7 +10,8 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -19,7 +20,12 @@ const (
 	kindDeployment  = "Deployment"
 	kindStatefulSet = "StatefulSet"
 	kindDaemonSet   = "DaemonSet"
+	kindReplicaSet  = "ReplicaSet"
+	kindCronJob     = "CronJob"
+	kindJob         = "Job"
+	kindPod         = "Pod"
 
+	blockedByNoPods   = "it has no pods, so a problem with the change would only show up later"
 	blockedByOnDelete = "its update strategy is OnDelete, so running pods would not change"
 )
 
@@ -30,6 +36,9 @@ type workload struct {
 	object client.Object
 	labels map[string]string
 	pod    *corev1.PodSpec
+
+	// Picks the pods and ReplicaSets that this workload may own.
+	selector *metav1.LabelSelector
 
 	// Why the tool must not patch it. Empty when it may.
 	blocked string
@@ -51,9 +60,24 @@ func listWorkloads(ctx context.Context, reader client.Reader, namespace string) 
 		found = append(found, workloads...)
 	}
 
-	return slices.DeleteFunc(found, func(w workload) bool {
-		return !w.object.GetDeletionTimestamp().IsZero() || ownedByBuiltIn(w.object)
-	}), nil
+	return withoutOwned(found), nil
+}
+
+func withoutOwned(found []workload) []workload {
+	owners := make(map[types.UID]*workload, len(found))
+	for i := range found {
+		owners[found[i].object.GetUID()] = &found[i]
+	}
+
+	var independent []workload
+
+	for i := range found {
+		if found[i].object.GetDeletionTimestamp().IsZero() && !coveredByOwner(&found[i], owners) {
+			independent = append(independent, found[i])
+		}
+	}
+
+	return independent
 }
 
 func getPatchable(ctx context.Context, reader client.Reader, kind string, key client.ObjectKey) (workload, error) {
@@ -94,7 +118,7 @@ func fromDeployment(deployment *appsv1.Deployment) workload {
 		blocked = "its rollout is paused, so running pods would not change"
 	}
 
-	return patchable(kindDeployment, deployment, &deployment.Spec.Template, blocked)
+	return patchable(kindDeployment, deployment, deployment.Spec.Selector, &deployment.Spec.Template, blocked)
 }
 
 func listStatefulSets(ctx context.Context, reader client.Reader, namespace string) ([]workload, error) {
@@ -117,7 +141,7 @@ func fromStatefulSet(set *appsv1.StatefulSet) workload {
 	default:
 	}
 
-	return patchable(kindStatefulSet, set, &set.Spec.Template, blocked)
+	return patchable(kindStatefulSet, set, set.Spec.Selector, &set.Spec.Template, blocked)
 }
 
 func listDaemonSets(ctx context.Context, reader client.Reader, namespace string) ([]workload, error) {
@@ -135,7 +159,7 @@ func fromDaemonSet(set *appsv1.DaemonSet) workload {
 		blocked = blockedByOnDelete
 	}
 
-	return patchable(kindDaemonSet, set, &set.Spec.Template, blocked)
+	return patchable(kindDaemonSet, set, set.Spec.Selector, &set.Spec.Template, blocked)
 }
 
 func listCronJobs(ctx context.Context, reader client.Reader, namespace string) ([]workload, error) {
@@ -148,7 +172,7 @@ func listCronJobs(ctx context.Context, reader client.Reader, namespace string) (
 		template := &c.Spec.JobTemplate.Spec.Template
 
 		return workload{
-			kind: "CronJob", object: c, labels: template.Labels, pod: &template.Spec,
+			kind: kindCronJob, object: c, labels: template.Labels, pod: &template.Spec,
 			blocked: "a change would only show up in a future run, too late to notice a failure",
 		}
 	}), nil
@@ -160,11 +184,11 @@ func listJobs(ctx context.Context, reader client.Reader, namespace string) ([]wo
 		return nil, err
 	}
 
-	running := slices.DeleteFunc(list.Items, func(j batchv1.Job) bool { return j.Status.CompletionTime != nil })
+	running := slices.DeleteFunc(list.Items, func(j batchv1.Job) bool { return isJobFinished(&j) })
 
 	return convert(running, func(j *batchv1.Job) workload {
 		return workload{
-			kind: "Job", object: j, labels: j.Spec.Template.Labels, pod: &j.Spec.Template.Spec,
+			kind: kindJob, selector: j.Spec.Selector, object: j, labels: j.Spec.Template.Labels, pod: &j.Spec.Template.Spec,
 			blocked: "the pod template of a Job cannot be changed",
 		}
 	}), nil
@@ -178,7 +202,8 @@ func listReplicaSets(ctx context.Context, reader client.Reader, namespace string
 
 	return convert(list.Items, func(r *appsv1.ReplicaSet) workload {
 		return workload{
-			kind: "ReplicaSet", object: r, labels: r.Spec.Template.Labels, pod: &r.Spec.Template.Spec,
+			kind: kindReplicaSet, selector: r.Spec.Selector, object: r,
+			labels: r.Spec.Template.Labels, pod: &r.Spec.Template.Spec,
 			blocked: "a ReplicaSet does not replace its running pods after a change",
 		}
 	}), nil
@@ -194,7 +219,7 @@ func listPods(ctx context.Context, reader client.Reader, namespace string) ([]wo
 
 	return convert(running, func(p *corev1.Pod) workload {
 		return workload{
-			kind: "Pod", object: p, labels: p.Labels, pod: &p.Spec,
+			kind: kindPod, object: p, labels: p.Labels, pod: &p.Spec,
 			blocked: "a running pod cannot be changed, and nothing would recreate it",
 		}
 	}), nil
@@ -217,25 +242,64 @@ func convert[T any](items []T, toWorkload func(*T) workload) []workload {
 	return workloads
 }
 
-func patchable(kind string, object client.Object, template *corev1.PodTemplateSpec, blocked string) workload {
+func patchable(
+	kind string, object client.Object, selector *metav1.LabelSelector, template *corev1.PodTemplateSpec,
+	blocked string,
+) workload {
+	if blocked == "" && stateOf(object).wanted == 0 {
+		blocked = blockedByNoPods
+	}
+
 	if owner := metav1.GetControllerOf(object); owner != nil {
 		blocked = fmt.Sprintf("it is managed by %s %q, which may undo the change", owner.Kind, owner.Name)
 	}
 
-	return workload{kind: kind, object: object, labels: template.Labels, pod: &template.Spec, blocked: blocked}
+	return workload{
+		kind: kind, object: object, selector: selector, labels: template.Labels, pod: &template.Spec, blocked: blocked,
+	}
 }
 
-// Such an object is already covered by its owner. Objects owned by a custom
-// resource are kept, because nothing else would report them.
-func ownedByBuiltIn(object client.Object) bool {
-	owner := metav1.GetControllerOf(object)
-	if owner == nil {
+// Anyone can write an owner reference, so a claim only counts if that owner
+// really manages this object. Otherwise it would hide the object from the report.
+func coveredByOwner(object *workload, owners map[types.UID]*workload) bool {
+	reference := metav1.GetControllerOf(object.object)
+	if reference == nil {
 		return false
 	}
 
-	group := schema.FromAPIVersionAndKind(owner.APIVersion, owner.Kind).Group
+	owner := owners[reference.UID]
+	if owner == nil || !creates(owner.kind, object.kind) {
+		return false
+	}
 
-	return group == appsv1.GroupName || group == batchv1.GroupName
+	// A CronJob has no selector.
+	if owner.selector == nil {
+		return true
+	}
+
+	selector, err := metav1.LabelSelectorAsSelector(owner.selector)
+
+	return err == nil && selector.Matches(labels.Set(object.labels))
+}
+
+func creates(owner, owned string) bool {
+	switch owned {
+	case kindReplicaSet:
+		return owner == kindDeployment
+	case kindJob:
+		return owner == kindCronJob
+	case kindPod:
+		return slices.Contains([]string{kindReplicaSet, kindStatefulSet, kindDaemonSet, kindJob}, owner)
+	default:
+		return false
+	}
+}
+
+func isJobFinished(job *batchv1.Job) bool {
+	return slices.ContainsFunc(job.Status.Conditions, func(condition batchv1.JobCondition) bool {
+		return condition.Status == corev1.ConditionTrue &&
+			(condition.Type == batchv1.JobComplete || condition.Type == batchv1.JobFailed)
+	})
 }
 
 func isFinished(pod *corev1.Pod) bool {

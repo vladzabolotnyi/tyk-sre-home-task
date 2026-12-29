@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -21,10 +22,17 @@ import (
 )
 
 const (
+	tooLargeToList = "it has too many containers or settings to list, so check it by hand"
+
 	previewRefresh = time.Minute
 
-	// Keeps the object well below the size Kubernetes can store.
 	maxReportedWorkloads = 500
+
+	// Kubernetes cannot store an object above about 1.5 MB.
+	maxReportBytes = 1 << 20
+
+	// Stops one huge workload from using up the space of all the others.
+	maxWorkloadBytes = 32 << 10
 )
 
 var errUnknownMode = errors.New("unknown mode")
@@ -119,10 +127,10 @@ func (r *WorkloadHardeningReconciler) preview(ctx context.Context, request *srev
 		notes = append(notes, "No matching workloads in: "+strings.Join(selection.emptyNamespaces, ", ")+".")
 	}
 
-	if total := len(status.Workloads); total > maxReportedWorkloads {
-		status.Workloads = status.Workloads[:maxReportedWorkloads]
+	if total, shown := len(status.Workloads), countThatFit(status.Workloads); shown < total {
+		status.Workloads = status.Workloads[:shown]
 		notes = append(notes, fmt.Sprintf("Showing %d of %d workloads. Use fewer namespaces to see the rest.",
-			maxReportedWorkloads, total))
+			shown, total))
 	}
 
 	setPreviewed(request, metav1.ConditionTrue, "PreviewReady", strings.Join(notes, " "))
@@ -192,9 +200,37 @@ func reportOn(target *workload, defaults *srev1alpha1.ResourceDefaults) *srev1al
 		report.Reason = target.blocked
 	default:
 		report.Action = srev1alpha1.ActionPatch
+		report.Risks = risksOf(target)
+	}
+
+	if sizeOf(report) > maxWorkloadBytes {
+		report.Action, report.Reason = srev1alpha1.ActionReport, tooLargeToList
+		report.Changes, report.Findings, report.Risks = nil, []string{tooLargeToList}, nil
 	}
 
 	return report
+}
+
+func countThatFit(reports []srev1alpha1.WorkloadReport) int {
+	size := 0
+
+	for i := range reports {
+		size += sizeOf(&reports[i])
+		if size > maxReportBytes || i == maxReportedWorkloads {
+			return i
+		}
+	}
+
+	return len(reports)
+}
+
+func sizeOf(report *srev1alpha1.WorkloadReport) int {
+	raw, err := json.Marshal(report)
+	if err != nil {
+		return maxReportBytes
+	}
+
+	return len(raw)
 }
 
 func addReport(status *srev1alpha1.WorkloadHardeningStatus, report *srev1alpha1.WorkloadReport) {

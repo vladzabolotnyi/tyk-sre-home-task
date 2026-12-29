@@ -110,6 +110,52 @@ func TestApplySkipsWorkloadThatWasAlreadyUnhealthy(t *testing.T) {
 
 	run.wantResult("broken", srev1alpha1.ResultSkipped)
 	run.wantUntouched("broken")
+	run.steps(1)
+	run.wantOutcome(reasonPartial)
+}
+
+func TestApplyNeverSharesWorkloadWithAnotherRequest(t *testing.T) {
+	t.Parallel()
+
+	first := startRun(t, "shared")
+	second := *first
+	second.request = newHardening(&srev1alpha1.WorkloadHardeningSpec{
+		Mode: srev1alpha1.ModeApply, Namespaces: []string{first.namespace},
+	})
+	must(t, testClient.Create(t.Context(), second.request))
+
+	first.steps(2)
+	second.steps(3)
+	second.wantResult("shared", srev1alpha1.ResultPending)
+
+	first.steps(1)
+	first.becomeHealthy("shared")
+	first.waitUntilTrusted()
+	second.steps(1)
+	second.wantResult("shared", srev1alpha1.ResultSkipped)
+
+	second.switchToUndo()
+	second.steps(4)
+	second.wantUndone(reasonCompleted)
+	first.wantHardened("shared")
+}
+
+func TestApplyIgnoresForgedStatus(t *testing.T) {
+	t.Parallel()
+
+	run := startRun(t)
+	victim := startRun(t, "victim")
+
+	run.steps(1)
+	run.request.Status.Workloads = []srev1alpha1.WorkloadReport{{
+		Kind: kindDeployment, Namespace: victim.namespace, Name: "victim",
+		Action: srev1alpha1.ActionPatch, Result: srev1alpha1.ResultRollingOut,
+	}}
+	must(t, testClient.Status().Update(t.Context(), run.request))
+
+	run.steps(1)
+	run.wantResult("victim", srev1alpha1.ResultSkipped)
+	victim.wantUntouched("victim")
 }
 
 func TestApplyGivesUpWhenChangeKeepsBeingUndone(t *testing.T) {
@@ -133,7 +179,7 @@ func TestApplyRunsOnlyOnce(t *testing.T) {
 
 	run := startRun(t)
 	run.steps(2)
-	run.wantOutcome(reasonCompleted)
+	run.wantOutcome(reasonNoWorkloads)
 
 	run.addHealthyDeployment("latecomer")
 	run.steps(3)

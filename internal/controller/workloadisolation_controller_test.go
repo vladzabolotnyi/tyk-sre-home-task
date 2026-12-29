@@ -290,6 +290,9 @@ func TestReconcileWarnsAboutPodsOnBothSides(t *testing.T) {
 
 func TestAPIServerProtectsSystemNamespaces(t *testing.T) {
 	t.Parallel()
+
+	earlier := newHardening(&srev1alpha1.WorkloadHardeningSpec{Namespaces: []string{"kube-public"}})
+	must(t, testClient.Create(t.Context(), earlier))
 	installAdmissionPolicy(t)
 
 	isolationA, isolationB := gatewayFromDashboard(), gatewayFromDashboard()
@@ -307,16 +310,31 @@ func TestAPIServerProtectsSystemNamespaces(t *testing.T) {
 	for name, request := range requests {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-
-			// The API server takes a moment to start enforcing a new admission policy.
-			err := wait.PollUntilContextTimeout(t.Context(), 100*time.Millisecond, 20*time.Second, true,
-				func(ctx context.Context) (bool, error) {
-					return apierrors.IsInvalid(testClient.Create(ctx, request(), client.DryRunAll)), nil
-				})
-			if err != nil {
-				t.Errorf("touching kube-system was not refused: %v", err)
-			}
+			wantRefused(t, func(ctx context.Context) error {
+				return testClient.Create(ctx, request(), client.DryRunAll)
+			})
 		})
+	}
+
+	t.Run("earlier preview switched to apply", func(t *testing.T) {
+		t.Parallel()
+		wantRefused(t, func(ctx context.Context) error {
+			changed := earlier.DeepCopy()
+			changed.Spec.Mode = srev1alpha1.ModeApply
+
+			return testClient.Update(ctx, changed, client.DryRunAll)
+		})
+	})
+}
+
+func wantRefused(t *testing.T, request func(context.Context) error) {
+	t.Helper()
+
+	// The API server takes a moment to start enforcing a new admission policy.
+	err := wait.PollUntilContextTimeout(t.Context(), 100*time.Millisecond, 20*time.Second, true,
+		func(ctx context.Context) (bool, error) { return apierrors.IsInvalid(request(ctx)), nil })
+	if err != nil {
+		t.Errorf("touching a protected namespace was not refused: %v", err)
 	}
 }
 
