@@ -139,6 +139,9 @@ are only reported, with the reason.
 ([envtest](https://book.kubebuilder.io/reference/envtest.html)). `envtest` runs no pods and does not clean up
 owned objects, so the scripts above cover traffic, rollouts and policy removal.
 
+GitHub Actions runs the linters, `make test`, and `make verify` on a new kind cluster for every pull request and
+push to `main`.
+
 **The tricky case we chose:** `TestReconcileDoesNotRestorePolicyDuringDeletion`. While an isolation is being
 deleted, its policy can disappear first. A controller that simply repairs missing policies would recreate it
 and block the traffic again, just as someone is trying to turn isolation off.
@@ -179,8 +182,7 @@ the workload. An `Undo` mode would restore only the fields that still have our v
 through the same health checks. `kubectl rollout undo` is not enough, because it also reverts anything else
 that changed since.
 
-**Then:** find out why open connections survive and compare with Calico and Cilium; test UDP; run the scripts
-in CI; add metrics for active isolations and failed runs, a Helm chart, and default resources based on
+**Then:** find out why open connections survive and compare with Calico and Cilium; test UDP; add metrics for active isolations and failed runs, a Helm chart, and default resources based on
 measured usage.
 
 ## Time and feedback on the brief
