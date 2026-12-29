@@ -58,6 +58,18 @@ k patch workloadhardening harden-tenants --type merge -p '{"spec":{"mode":"Undo"
 
 Applying and undoing both restart the workloads they change.
 
+### Watch it
+
+`./demo/metrics.sh` prints the tool's Prometheus metrics, served on port 8080 at `/metrics`:
+
+| Metric | Use it to |
+|---|---|
+| `tyk_sre_isolations{state}` | Notice an isolation that `Failed`, or one left on after an incident |
+| `tyk_sre_isolations_with_warning` | Notice an isolation that does not cover every pod |
+| `tyk_sre_hardening_requests{mode,state}` | Alert on `RolloutFailed` or `NeedsAttention` |
+
+The endpoint also has controller-runtime's own metrics, such as reconcile errors and duration.
+
 ## How it works
 
 ```
@@ -143,6 +155,10 @@ limit, our request stays, because without one Kubernetes would use the whole lim
 **Apply stops at a failure, undo waits.** A failed apply should not spread. A failed undo should not leave the
 remaining apps changed forever, so it waits, reports `NeedsAttention`, and goes on once the app is healthy.
 
+**Metrics are counted on every scrape,** from the requests in the cluster, not kept as running totals. They
+survive a restart and cannot drift. If the requests cannot be read, the scrape fails, because reporting zero
+isolations would be worse. The endpoint is plain HTTP without a login, as it only shows counts.
+
 **Workload types.** Deployments, StatefulSets and DaemonSets are patched, because they replace their pods
 after a change. CronJobs, Jobs, standalone ReplicaSets and Pods, and anything managed by another controller
 are only reported, with the reason.
@@ -193,8 +209,8 @@ as healthy until the moment it crashes.
 
 ## With more time
 
-Find out why open connections survive and compare with Calico and Cilium; test UDP; add metrics for active
-isolations and failed runs, a Helm chart, and default resources based on measured usage.
+Find out why open connections survive and compare with Calico and Cilium; test UDP; add a Helm chart,
+alerting rules, and default resources based on measured usage.
 
 ## Time and feedback on the brief
 

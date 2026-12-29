@@ -114,6 +114,7 @@ linters:
           allow:
             - $gostd
             - github.com/google/go-cmp
+            - github.com/prometheus/client_golang
             - github.com/vladzabolotnyi/tyk-sre-home-task
             - k8s.io
             - sigs.k8s.io

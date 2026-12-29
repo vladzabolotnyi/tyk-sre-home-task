@@ -30,6 +30,11 @@ step() { printf '\n%s\n' "$1"; }
 pass() { echo "  PASS  $1"; }
 fail() { echo "  FAIL  $1"; failures=$((failures + 1)); }
 
+metric() {
+  local line; line=$(./metrics.sh | grep -F "${1% *}" || true)
+  if [ "$line" = "$1" ]; then pass "metric $line"; else fail "metric is '$line', expected '$1'"; fi
+}
+
 # "tenant-a/deploy/gateway" "dashboard.tenant-b"
 reaches() { k -n "${1%%/*}" exec "${1#*/}" -- curl -s -o /dev/null -m 2 "http://$2/hostname" 2>/dev/null; }
 
@@ -60,6 +65,7 @@ A_to_B open; B_to_A open; bystanders
 step "2. Isolation blocks both directions and nothing else"
 isolation verify-isolation | k apply -f - >/dev/null
 A_to_B blocked; B_to_A blocked; bystanders
+metric "tyk_sre_isolations{state=\"Applied\"} 1"
 
 step "3. Replacement pods are covered"
 k -n tenant-b rollout restart deploy/dashboard >/dev/null
@@ -92,6 +98,7 @@ if k wait --for=condition=Warning workloadisolation/verify-isolation --timeout=2
 else
   fail "no warning in status"
 fi
+metric "tyk_sre_isolations_with_warning 1"
 A_to_B blocked
 expect open tenant-a/pod/gateway-host "$(k -n tenant-b get svc dashboard -o jsonpath='{.spec.clusterIP}')"
 

@@ -96,6 +96,8 @@ check "the next app was left alone" [ "$(field verify-bad deploy/b-next '{.metad
 check "both old pods of the broken app still serve" [ "$(field verify-bad deploy/a-too-hungry '{.status.availableReplicas}')" = 2 ]
 echo "  status says: $(k get workloadhardening verify-bad -o jsonpath='{.status.conditions[?(@.type=="Applied")].message}')"
 
+check "the failure shows up in the metrics" grep -qE 'state="RolloutFailed"} [1-9]' <<<"$(./metrics.sh)"
+
 step "3. Undo restores both runs, starting with the broken app"
 undo verify-bad
 undo verify-good
