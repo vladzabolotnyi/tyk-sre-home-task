@@ -1,0 +1,9 @@
+apiVersion: sre.tyk.io/v1alpha1
+kind: WorkloadHardening
+metadata:
+  name: harden-tenant-d
+spec:
+  mode: Apply
+  namespaces: [tenant-d]
+  # Short, so the demo does not have to wait five minutes for the failure.
+  rolloutTimeoutSeconds: 30

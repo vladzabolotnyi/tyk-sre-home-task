@@ -1,0 +1,7 @@
+apiVersion: sre.tyk.io/v1alpha1
+kind: WorkloadHardening
+metadata:
+  name: harden-tenant-c
+spec:
+  mode: Preview
+  namespaces: [tenant-c]

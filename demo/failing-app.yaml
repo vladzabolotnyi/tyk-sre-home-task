@@ -1,0 +1,55 @@
+# Two apps in their own namespace, to show what happens when hardening breaks an app.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: tenant-d
+---
+# Exits as soon as hardening takes privileges away, like an app that needs them.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: a-breaks
+  namespace: tenant-d
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: a-breaks
+  template:
+    metadata:
+      labels:
+        app: a-breaks
+    spec:
+      containers:
+        - name: app
+          image: registry.k8s.io/e2e-test-images/agnhost:2.53
+          command:
+            - sh
+            - -c
+            - "! grep -q NoNewPrivs:.1 /proc/self/status && exec /agnhost netexec --http-port=8080"
+          readinessProbe:
+            httpGet: {path: /healthz, port: 8080}
+            periodSeconds: 1
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: b-next
+  namespace: tenant-d
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: b-next
+  template:
+    metadata:
+      labels:
+        app: b-next
+    spec:
+      containers:
+        - name: app
+          image: registry.k8s.io/e2e-test-images/agnhost:2.53
+          args: ["netexec", "--http-port=8080"]
+          readinessProbe:
+            httpGet: {path: /healthz, port: 8080}
+            periodSeconds: 1
