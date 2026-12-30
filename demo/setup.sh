@@ -26,7 +26,7 @@ k apply -f "https://raw.githubusercontent.com/kubernetes-sigs/kube-network-polic
 k -n kube-system rollout status ds/kube-network-policies --timeout=180s
 
 k apply -f sample-apps.yaml
-for d in tenant-a/gateway tenant-b/dashboard tenant-b/reports tenant-c/billing; do
+for d in tenant-a/gateway tenant-b/dashboard tenant-b/reports tenant-c/billing tenant-c/audit; do
   k -n "${d%/*}" rollout status "deploy/${d#*/}" --timeout=180s
 done
 echo "Ready. Use: kubectl --context ${CTX} ..."
