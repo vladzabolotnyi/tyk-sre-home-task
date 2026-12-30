@@ -37,6 +37,7 @@ const (
 
 	reasonPartial     = "CompletedWithSkips"
 	reasonNoWorkloads = "NoWorkloads"
+	reasonBadSelector = "InvalidSelector"
 )
 
 var errRefused = errors.New("the API server refused the change")
@@ -72,6 +73,8 @@ func (r *WorkloadHardeningReconciler) takeStep(
 		return nil
 	}
 
+	setApplied(request, metav1.ConditionFalse, reasonInProgress, "Changing one workload at a time.")
+
 	if report.Result == srev1alpha1.ResultRollingOut {
 		return r.rollOut(ctx, request, report)
 	}
@@ -86,8 +89,6 @@ func (r *WorkloadHardeningReconciler) takeStep(
 
 		return nil
 	}
-
-	setApplied(request, metav1.ConditionFalse, reasonInProgress, "Changing one workload at a time.")
 
 	return r.begin(ctx, request, report)
 }
@@ -162,7 +163,14 @@ func countWith(status *srev1alpha1.WorkloadHardeningStatus, result srev1alpha1.R
 func (r *WorkloadHardeningReconciler) queueWorkloads(
 	ctx context.Context, request *srev1alpha1.WorkloadHardening,
 ) error {
-	if err := r.preview(ctx, request); err != nil {
+	err := r.preview(ctx, request)
+	if errors.Is(err, errBadSelector) {
+		setApplied(request, metav1.ConditionFalse, reasonBadSelector, "Nothing was changed: "+err.Error())
+
+		return nil
+	}
+
+	if err != nil {
 		return err
 	}
 
@@ -216,7 +224,6 @@ func (r *WorkloadHardeningReconciler) begin(
 	default:
 		report.Changes, report.Findings = plan.Changes, plan.Findings
 		report.Result = srev1alpha1.ResultRollingOut
-		report.StartedAt = new(metav1.NewTime(r.Now()))
 	}
 
 	return nil
@@ -251,11 +258,15 @@ func (r *WorkloadHardeningReconciler) rollOut(
 	default:
 	}
 
-	err = r.patch(ctx, original, &target)
+	err = r.patch(ctx, original, &target, report)
 	if errors.Is(err, errRefused) {
 		stop(request, report, err.Error())
 
 		return nil
+	}
+
+	if err != nil {
+		setApplied(request, metav1.ConditionFalse, reasonInProgress, "Trying again: "+err.Error())
 	}
 
 	return err
@@ -278,6 +289,8 @@ func (r *WorkloadHardeningReconciler) watch(
 	ctx context.Context, request *srev1alpha1.WorkloadHardening, report *srev1alpha1.WorkloadReport,
 	target *workload,
 ) error {
+	r.startClock(report)
+
 	pods, err := r.podsOf(ctx, target)
 	if err != nil {
 		return err
@@ -319,10 +332,20 @@ func (r *WorkloadHardeningReconciler) timedOut(
 ) bool {
 	timeout := time.Duration(request.Spec.RolloutTimeoutSeconds) * time.Second
 
-	return r.Now().Sub(report.StartedAt.Time) > timeout
+	return report.StartedAt != nil && r.Now().Sub(report.StartedAt.Time) > timeout
 }
 
-func (r *WorkloadHardeningReconciler) patch(ctx context.Context, original runtime.Object, target *workload) error {
+// Runs only once the workload has changed. Time during which the tool was down
+// or could not make the change must not count as a failed rollout.
+func (r *WorkloadHardeningReconciler) startClock(report *srev1alpha1.WorkloadReport) {
+	if report.StartedAt == nil {
+		report.StartedAt = new(metav1.NewTime(r.Now()))
+	}
+}
+
+func (r *WorkloadHardeningReconciler) patch(
+	ctx context.Context, original runtime.Object, target *workload, report *srev1alpha1.WorkloadReport,
+) error {
 	base, isObject := original.(client.Object)
 	if !isObject {
 		return fmt.Errorf("%w: %s", errNotPatchable, target.kind)
@@ -340,6 +363,7 @@ func (r *WorkloadHardeningReconciler) patch(ctx context.Context, original runtim
 		return fmt.Errorf("patch %s %s: %w", target.kind, key, err)
 	}
 
+	r.startClock(report)
 	logf.FromContext(ctx).Info("Changed workload", "kind", target.kind, "workload", key)
 
 	return nil

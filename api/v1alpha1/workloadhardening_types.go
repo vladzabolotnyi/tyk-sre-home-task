@@ -59,7 +59,7 @@ const (
 	// ResultFailed means the workload did not become healthy after the change.
 	ResultFailed RolloutResult = "Failed"
 
-	// ResultSkipped means the workload was not changed, for the given reason.
+	// ResultSkipped means the workload was left as it was, for the given reason.
 	ResultSkipped RolloutResult = "Skipped"
 
 	// ResultUndone means the changes were removed and the workload stayed healthy.
@@ -139,7 +139,7 @@ type WorkloadHardeningStatus struct {
 	// +optional
 	Compliant int64 `json:"compliant"`
 
-	// Workloads lists every workload that is not compliant.
+	// Workloads lists the workloads that are not compliant, up to a size limit.
 	// +optional
 	// +listType=atomic
 	Workloads []WorkloadReport `json:"workloads,omitempty"`
@@ -180,7 +180,7 @@ type WorkloadReport struct {
 	// +optional
 	Result RolloutResult `json:"result,omitempty"`
 
-	// StartedAt is when the tool began to change this workload.
+	// StartedAt is when the tool changed this workload.
 	// +optional
 	StartedAt *metav1.Time `json:"startedAt,omitempty"`
 

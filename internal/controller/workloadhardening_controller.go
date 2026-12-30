@@ -11,7 +11,6 @@ import (
 
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -35,7 +34,10 @@ const (
 	maxWorkloadBytes = 32 << 10
 )
 
-var errUnknownMode = errors.New("unknown mode")
+var (
+	errUnknownMode = errors.New("unknown mode")
+	errBadSelector = errors.New("the selector is invalid")
+)
 
 // WorkloadHardeningReconciler finds and fills in missing resource limits and security settings.
 type WorkloadHardeningReconciler struct {
@@ -93,7 +95,11 @@ func (r *WorkloadHardeningReconciler) refreshPreview(
 	ctx context.Context, request *srev1alpha1.WorkloadHardening,
 ) (ctrl.Result, error) {
 	before := request.Status.DeepCopy()
+
 	previewErr := r.preview(ctx, request)
+	if errors.Is(previewErr, errBadSelector) {
+		previewErr = nil
+	}
 
 	var statusErr error
 	if !equality.Semantic.DeepEqual(before, &request.Status) {
@@ -110,7 +116,12 @@ func (r *WorkloadHardeningReconciler) refreshPreview(
 func (r *WorkloadHardeningReconciler) preview(ctx context.Context, request *srev1alpha1.WorkloadHardening) error {
 	selection, err := r.selectWorkloads(ctx, &request.Spec)
 	if err != nil {
-		setPreviewed(request, metav1.ConditionFalse, "PreviewFailed", err.Error())
+		reason := "PreviewFailed"
+		if errors.Is(err, errBadSelector) {
+			reason = reasonBadSelector
+		}
+
+		setPreviewed(request, metav1.ConditionFalse, reason, err.Error())
 
 		return err
 	}
@@ -177,7 +188,7 @@ func podSelector(spec *srev1alpha1.WorkloadHardeningSpec) (labels.Selector, erro
 
 	selector, err := metav1.LabelSelectorAsSelector(spec.Selector)
 	if err != nil {
-		return nil, fmt.Errorf("read selector: %w", err)
+		return nil, fmt.Errorf("%w: %w", errBadSelector, err)
 	}
 
 	return selector, nil
@@ -251,11 +262,5 @@ func addReport(status *srev1alpha1.WorkloadHardeningStatus, report *srev1alpha1.
 func setPreviewed(
 	request *srev1alpha1.WorkloadHardening, conditionStatus metav1.ConditionStatus, reason, message string,
 ) {
-	meta.SetStatusCondition(&request.Status.Conditions, metav1.Condition{
-		Type:               srev1alpha1.ConditionPreviewed,
-		Status:             conditionStatus,
-		Reason:             reason,
-		Message:            message,
-		ObservedGeneration: request.Generation,
-	})
+	setCondition(request, srev1alpha1.ConditionPreviewed, conditionStatus, reason, message)
 }

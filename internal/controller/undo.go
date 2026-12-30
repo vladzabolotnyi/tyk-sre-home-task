@@ -120,7 +120,6 @@ func (r *WorkloadHardeningReconciler) takeUndoStep(
 	}
 
 	report.Result = srev1alpha1.ResultRollingOut
-	report.StartedAt = new(metav1.NewTime(r.Now()))
 
 	return nil
 }
@@ -151,11 +150,15 @@ func (r *WorkloadHardeningReconciler) restore(
 	default:
 	}
 
-	err = r.patch(ctx, original, &target)
+	err = r.patch(ctx, original, &target, report)
 	if errors.Is(err, errRefused) {
 		skip(report, err.Error())
 
 		return nil
+	}
+
+	if err != nil {
+		setUndone(request, metav1.ConditionFalse, reasonInProgress, "Trying again: "+err.Error())
 	}
 
 	return err
@@ -167,6 +170,8 @@ func (r *WorkloadHardeningReconciler) watchRestored(
 	ctx context.Context, request *srev1alpha1.WorkloadHardening, report *srev1alpha1.WorkloadReport,
 	target *workload,
 ) error {
+	r.startClock(report)
+
 	pods, err := r.podsOf(ctx, target)
 	if err != nil {
 		return err

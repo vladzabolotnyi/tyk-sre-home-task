@@ -82,6 +82,25 @@ func TestUndoWaitsForUnhealthyAppInsteadOfGivingUp(t *testing.T) {
 	run.wantUntouched("second")
 }
 
+func TestUndoContinuesAfterLongPause(t *testing.T) {
+	t.Parallel()
+
+	run := startRun(t, "paused")
+	run.applyTo("paused")
+	run.switchToUndo()
+	run.steps(2)
+	run.wantResult("paused", srev1alpha1.ResultRollingOut)
+	run.wantHardened("paused")
+
+	run.clock = run.clock.Add(time.Hour)
+	run.steps(1)
+	run.wantUntouched("paused")
+
+	run.becomeHealthy("paused")
+	run.waitUntilTrusted()
+	run.wantResult("paused", srev1alpha1.ResultUndone)
+}
+
 func TestUndoInterruptsRunningApply(t *testing.T) {
 	t.Parallel()
 

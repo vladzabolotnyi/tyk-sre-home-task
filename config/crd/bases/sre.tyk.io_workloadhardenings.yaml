@@ -284,7 +284,8 @@ spec:
                 format: int64
                 type: integer
               workloads:
-                description: Workloads lists every workload that is not compliant.
+                description: Workloads lists the workloads that are not compliant,
+                  up to a size limit.
                 items:
                   description: WorkloadReport is the result for one workload.
                   properties:
@@ -332,8 +333,7 @@ spec:
                       type: array
                       x-kubernetes-list-type: atomic
                     startedAt:
-                      description: StartedAt is when the tool began to change this
-                        workload.
+                      description: StartedAt is when the tool changed this workload.
                       format: date-time
                       type: string
                   required:

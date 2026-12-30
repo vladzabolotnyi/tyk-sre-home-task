@@ -174,6 +174,38 @@ func TestApplyGivesUpWhenChangeKeepsBeingUndone(t *testing.T) {
 	run.wantUntouched("contested")
 }
 
+func TestApplyContinuesAfterLongPause(t *testing.T) {
+	t.Parallel()
+
+	run := startRun(t, "paused")
+	run.steps(2)
+	run.wantResult("paused", srev1alpha1.ResultRollingOut)
+	run.wantUntouched("paused")
+
+	run.clock = run.clock.Add(time.Hour)
+	run.steps(1)
+	run.wantHardened("paused")
+
+	run.becomeHealthy("paused")
+	run.waitUntilTrusted()
+	run.wantResult("paused", srev1alpha1.ResultHealthy)
+}
+
+func TestApplyReportsInvalidSelector(t *testing.T) {
+	t.Parallel()
+
+	run := startRun(t, "app")
+	run.request = newHardening(&srev1alpha1.WorkloadHardeningSpec{
+		Mode: srev1alpha1.ModeApply, Namespaces: []string{run.namespace},
+		Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "not a label value!"}},
+	})
+	must(t, testClient.Create(t.Context(), run.request))
+
+	run.steps(3)
+	run.wantOutcome(reasonBadSelector)
+	run.wantUntouched("app")
+}
+
 func TestApplyRunsOnlyOnce(t *testing.T) {
 	t.Parallel()
 

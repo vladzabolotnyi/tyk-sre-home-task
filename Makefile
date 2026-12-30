@@ -65,7 +65,7 @@ clean: ## Remove the tool, its requests and the sample apps, but keep the cluste
 	@if $(KUBECTL) get crd workloadisolations.sre.tyk.io workloadhardenings.sre.tyk.io >/dev/null 2>&1; then \
 		$(KUBECTL) delete workloadisolations,workloadhardenings --all --cascade=foreground --timeout=60s; fi
 	$(KUBECTL) delete -k config --ignore-not-found
-	$(KUBECTL) delete -f demo/isolation-policy.yaml -f demo/sample-apps.yaml --ignore-not-found
+	$(KUBECTL) delete -f demo/isolation-policy.yaml -f demo/sample-apps.yaml -f demo/failing-app.yaml --ignore-not-found
 	$(KUBECTL) delete namespace -l sre.tyk.io/integration-test=true
 
 .PHONY: destroy
