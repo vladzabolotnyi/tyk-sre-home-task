@@ -12,7 +12,8 @@ A workload is an app running in the cluster, such as a Deployment or a StatefulS
 
 ## Try it
 
-You need Docker, [kind](https://kind.sigs.k8s.io/), kubectl and Go 1.27.
+You need Docker, [kind](https://kind.sigs.k8s.io/), kubectl, [Helm](https://helm.sh/) and Go 1.27. Helm is needed for
+`make deploy-helm` and for one of the tests, which is skipped without it.
 
 ```sh
 make cluster   # create a kind cluster with sample apps
@@ -77,6 +78,18 @@ k patch workloadhardening harden-tenants --type merge -p '{"spec":{"mode":"Undo"
 
 Both apply and undo restart the pods of the workloads they change.
 
+To see what happens when hardening breaks an app, use the two apps in `demo/failing-app.yaml`:
+
+```sh
+k apply -f demo/failing-app.yaml
+k -n tenant-d rollout status deploy/a-breaks
+k -n tenant-d rollout status deploy/b-next
+k apply -f demo/hardening-failing-app.yaml           # a-breaks fails, so b-next is not changed
+k get workloadhardening harden-tenant-d -w
+
+k patch workloadhardening harden-tenant-d --type merge -p '{"spec":{"mode":"Undo"}}'    # repairs a-breaks
+```
+
 ### Watch it
 
 The tool has Prometheus metrics on port 8080 at `/metrics`. To print them, run `./demo/metrics.sh`.
@@ -118,6 +131,8 @@ Preview and apply use the same function, `hardening.Harden`, so both follow the 
 
 Apply changes one workload at a time. It waits until the workload is healthy and stays healthy for 20 seconds,
 then moves to the next one. If a workload fails, it stops.
+
+If a workload was already unhealthy before the change, the tool skips it and goes on with the next one.
 
 The tool saves its progress in `status` before each change. If the tool restarts, it continues from there.
 
@@ -195,7 +210,7 @@ We **warn** in `status` about problems that depend on what is running right now,
 pods. This can change a minute later, and it should not stop an SRE during an incident.
 
 Kubernetes cannot check every label when you create a request. If a label is invalid, the request is accepted but
-shows `POLICY APPLIED: False`.
+shows `POLICY APPLIED: False`. For hardening, `APPLIED` shows `InvalidSelector` and nothing is changed.
 
 ### Namespaces we never touch
 
@@ -306,42 +321,46 @@ healthy until the moment it crashes.
 
 ## Known limitations
 
-### Isolation
+These are the most important ones:
 
-- **Open connections are not cut.** Isolation blocks new connections. In our test, a connection that was already open
-  still worked 76 seconds later. The documentation of the enforcer says it should be blocked, and we did not find out
-  why it is not. `status` warns about this. Restarting the pods closes the connections, but it can also destroy
-  evidence, so the SRE has to decide.
-- **Traffic through a node is not blocked.** This means NodePort and LoadBalancer Services and pods with a `hostPort`.
-  This traffic seems to come from the node and not from the other workload, so the policy does not match it. Blocking
-  the node would also block other traffic. `status` names these Services and pods. To complete the isolation, stop
-  exposing them this way.
-- **Traffic through a proxy is not blocked.** If both workloads can reach the same proxy, such as an ingress, they can
-  still talk through it. The tool does not detect this.
-- **Isolation depends on labels.** Anyone who can change the labels of a pod can take it out of the isolation. `status`
-  warns if one side has no pods, but not if it only loses some.
+1. **Open connections are not cut.** Isolation blocks new connections. In our test, a connection that was already open
+   still worked 76 seconds later. The documentation of the enforcer says it should be blocked, and we did not find out
+   why it is not. `status` warns about this. Restarting the pods closes the connections, but it can also destroy
+   evidence, so the SRE has to decide.
+2. **Traffic through a node or a proxy is not blocked.** This means NodePort and LoadBalancer Services, pods with a
+   `hostPort`, and proxies that both workloads can reach, such as an ingress. `status` names the Services and pods, but
+   it does not detect proxies.
+3. **Isolation needs a running enforcer.** The enforcer is the program on each node that blocks the traffic. If it is
+   not installed, or if it stops on a node, traffic on that node is allowed again. `status` only tells you that the
+   policy exists, so monitor the enforcer too.
+4. **A bad change can still take an app down.** Preview lists the reasons under `risks`:
+   - The app uses the `Recreate` strategy, which stops all old pods first.
+   - The app has no readiness probe and crashes after its old pods are gone.
+   - The new pod works for a short time and then crashes. With too little memory, this happened in 2 of our 30 test
+     rollouts, and one of two pods was lost. Setting `minReadySeconds` on the app makes this less likely.
+5. **The tool has powerful permissions.** It can change any Deployment in the cluster, because Kubernetes cannot limit
+   this to certain fields. Protect its namespace as carefully as `kube-system`.
+
+<details>
+<summary>More about isolation</summary>
+
+- Anyone who can change the labels of a pod can take it out of the isolation. `status` warns if one side has no pods,
+  but not if it only loses some.
 - Pods on the node's network cannot be isolated. `status` shows how many there are.
-- **Isolation needs a running enforcer.** The enforcer is the program on each node that blocks the traffic. If it is not
-  installed, or if it stops on a node, traffic on that node is allowed again. `status` does not show this. It only tells
-  you that the policy exists. Monitor the enforcer, for example with an alert when one of its pods is not running.
-- If another `Admin` policy also has priority 0, Kubernetes does not say which one wins.
-- The policy covers all protocols, but we only tested TCP and UDP.
 - Each side of an isolation is one namespace. To isolate more, create one request for each pair.
+- The policy covers all protocols, but we only tested TCP and UDP.
+- If another `Admin` policy also has priority 0, Kubernetes does not say which one wins.
 - Right after the first install, turning isolation off can take up to about 30 seconds. Kubernetes needs this time to
-  notice the new resource type. We saw 20 seconds once. After that, it takes less than one second.
+  notice the new resource type. After that, it takes less than one second.
 - Delete all isolations before you remove the CRDs. `make clean` does this for you. Otherwise the policies stay and keep
   blocking traffic. To fix it, install the CRDs again, and Kubernetes will finish the cleanup.
 - `kubectl delete --cascade=orphan` keeps the policy. You then have to delete the `ClusterNetworkPolicy` yourself.
 
-### Hardening
+</details>
 
-- **A bad change can take an app down** before the tool stops. This can happen in three cases, and preview lists them
-  under `risks`:
-  - The app uses the `Recreate` strategy, which stops all old pods first.
-  - The app has no readiness probe and crashes after its old pods are gone.
-  - The new pod works for a short time and then crashes. Kubernetes may already have stopped an old pod. With too
-    little memory, this happened in 2 of our 30 test rollouts, and one of two pods was lost. `minReadySeconds` makes it
-    less likely, but one pod ran for 19 seconds before it crashed.
+<details>
+<summary>More about hardening</summary>
+
 - If an app crashes more than 20 seconds after the change, the tool still counts it as healthy.
 - If a StatefulSet fails, one of its pods stays down. To fix it, undo the change *and* delete the broken pod. If the
   StatefulSet has only one pod, the app is down until then.
@@ -353,16 +372,18 @@ healthy until the moment it crashes.
   lower.
 - One request can cover up to 500 workloads, or fewer if they have many containers.
 
-### Security
+</details>
 
-- **The tool has powerful permissions.** It can change any Deployment in the cluster, because Kubernetes cannot limit
-  this to certain fields. Anyone who gets its token can do the same. Protect its namespace as carefully as
-  `kube-system`.
-- **A hardening request shows sensitive information.** It lists the names and weak points of workloads in any namespace
-  that is not protected. Kubernetes permissions also cannot allow preview but not apply. Only give this permission to
-  people you trust with the whole cluster.
-- **Any pod can read the metrics.** An attacker could see that an isolation is active. Allow only your monitoring
-  system to read them.
+<details>
+<summary>More about security</summary>
+
+- A hardening request lists the names and weak points of workloads in any namespace that is not protected. Kubernetes
+  permissions also cannot allow preview but not apply. Only give this permission to people you trust with the whole
+  cluster.
+- Any pod can read the metrics, so an attacker could see that an isolation is active. Allow only your monitoring system
+  to read them.
+
+</details>
 
 ## With more time
 
