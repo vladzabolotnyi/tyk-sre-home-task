@@ -34,9 +34,8 @@ test: generate ## Run the automated tests
 	KUBEBUILDER_ASSETS="$$($(ENVTEST) use 1.36 --bin-dir $(CURDIR)/bin -p path)" go test -count=1 ./...
 
 .PHONY: verify
-verify: ## Prove both features on the demo cluster with real traffic and rollouts
-	CLUSTER=$(CLUSTER) ./demo/verify-isolation.sh
-	CLUSTER=$(CLUSTER) ./demo/verify-hardening.sh
+verify: ## Run the integration tests on the demo cluster, with real traffic and rollouts
+	CLUSTER=$(CLUSTER) go test -tags integration -count=1 -timeout 10m -v ./integration
 
 .PHONY: lint
 lint: ## Run the linters
@@ -67,7 +66,7 @@ clean: ## Remove the tool, its requests and the sample apps, but keep the cluste
 		$(KUBECTL) delete workloadisolations,workloadhardenings --all --cascade=foreground --timeout=60s; fi
 	$(KUBECTL) delete -k config --ignore-not-found
 	$(KUBECTL) delete -f demo/isolation-policy.yaml -f demo/sample-apps.yaml --ignore-not-found
-	$(KUBECTL) delete namespace verify-good verify-bad --ignore-not-found
+	$(KUBECTL) delete namespace -l sre.tyk.io/integration-test=true
 
 .PHONY: destroy
 destroy: ## Delete the whole demo cluster

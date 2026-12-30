@@ -41,6 +41,8 @@ run:
   # Timeout for analysis, e.g. 30s, 5m.
   # Default: 1m
   timeout: 5m
+  build-tags:
+    - integration
 
 issues:
   # Maximum issues count per one linter.
@@ -104,6 +106,10 @@ linters:
         linters:
           - revive
         text: "add-constant:|cognitive-complexity:"
+      # These functions are the steps of a test, not helpers.
+      - path: integration/(isolation|hardening)_test\.go
+        linters:
+          - thelper
 
   settings:
     # Without rules depguard allows only the standard library. These are the

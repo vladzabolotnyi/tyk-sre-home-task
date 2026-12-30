@@ -14,8 +14,8 @@ You need Docker, [kind](https://kind.sigs.k8s.io/), kubectl and Go 1.27.
 ```sh
 make cluster   # kind cluster, network policy enforcer, sample apps
 make deploy    # build the image and deploy the tool
-make verify    # prove both features on that cluster (about 2 minutes)
-make test      # automated tests; downloads a local API server, needs no cluster
+make verify    # integration tests on that cluster, with real traffic (about 2 minutes)
+make test      # all other tests; downloads a local API server, needs no cluster
 ```
 
 Everything uses the `kind-tyk-sre` context and leaves your current one alone.
@@ -112,21 +112,31 @@ SRE ── kubectl ──> API server ──> refuses unsafe requests (validatio
 
 ## How isolation was verified
 
-`demo/verify-isolation.sh` sends real HTTP and UDP requests between pods, on the same node and across nodes. It
+`make verify` runs the tests in `integration/` against the tool on the kind cluster. `isolation_test.go` opens real
+TCP and UDP connections from every pod of one app to every pod of the other, within a node and between nodes. It
 checks that:
 
 1. everything is connected before isolation;
 2. isolation blocks both directions, and other traffic keeps working;
 3. replacement pods are blocked too;
-4. with two overlapping isolations, removing one keeps the block;
-5. the block holds, and can be removed, while the tool is down;
-6. a pod on the node's network is not isolated, and `status` says so;
-7. a NodePort gets around isolation, and `status` names it;
-8. protected namespaces are refused.
+4. deleting the request reconnects the two apps;
+5. with two overlapping isolations, removing one keeps the block;
+6. the block holds, and can be removed, while the tool is down;
+7. a pod on the node's network is not isolated, and `status` says so;
+8. a NodePort gets around isolation, and `status` names it;
+9. protected namespaces are refused.
 
-`demo/verify-hardening.sh` hardens healthy apps, then breaks one on purpose and checks that its old pods
-keep serving and the next app is not touched. It then undoes both runs and checks that every pod template is
-exactly as it was.
+Only a timeout counts as blocked. Any other error fails the test, so a broken check cannot pass as a working block.
+
+`hardening_test.go` hardens healthy apps, then breaks one on purpose and checks that its old pods keep serving and
+the next app is not touched. It undoes both runs and checks that every changed pod template is exactly as it was.
+
+Each test creates its own namespaces, so your own apps and requests are left alone. One test stops the tool for a
+few seconds. To run a single test:
+
+```sh
+go test -tags integration -v ./integration -run TestIsolationBlocksOnlyTheTwoWorkloads
+```
 
 ## Decisions
 
@@ -189,7 +199,9 @@ and anything without running pods are only reported, with the reason.
 
 `make test` runs unit tests for the hardening rules, and runs the controllers against a real API server
 ([envtest](https://book.kubebuilder.io/reference/envtest.html)). `envtest` runs no pods and does not clean up
-owned objects, so the scripts above cover traffic, rollouts and policy removal.
+owned objects, so `make verify` covers traffic, rollouts and policy removal. Those tests use
+[e2e-framework](https://github.com/kubernetes-sigs/e2e-framework) and a build tag, so `make test` never needs a
+cluster.
 
 GitHub Actions runs the linters, `make test`, and `make verify` on new kind clusters, once per install
 method, for every pull request and push to `main`.
@@ -218,7 +230,9 @@ as healthy until the moment it crashes.
   warns when a side matches no pods, but not when it only loses some.
 - Pods that use the node's network cannot be isolated. `status` counts them.
 - If another `Admin` policy also has priority 0, Kubernetes does not define which one wins.
-- The policy covers all protocols, but only HTTP over TCP and UDP were tested.
+- The policy covers all protocols, but only TCP and UDP were tested.
+- Right after the first install, turning isolation off can take up to about 30 seconds, because Kubernetes needs
+  that long to start cleaning up after a new resource type. We measured 20 seconds once; later it takes less than one.
 - Each side is one namespace. Isolating more takes one request per pair.
 - Delete isolations before uninstalling the tool, as `make clean` does. If the CRDs are deleted while an
   isolation is active, its policy stays and keeps blocking traffic, because Kubernetes cannot clean up after an
