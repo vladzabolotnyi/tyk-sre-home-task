@@ -321,8 +321,9 @@ healthy until the moment it crashes.
 - **Isolation depends on labels.** Anyone who can change the labels of a pod can take it out of the isolation. `status`
   warns if one side has no pods, but not if it only loses some.
 - Pods on the node's network cannot be isolated. `status` shows how many there are.
-- `status` tells you that the policy exists, not that traffic is blocked. If the cluster has no enforcer, nothing is
-  blocked.
+- **Isolation needs a running enforcer.** The enforcer is the program on each node that blocks the traffic. If it is not
+  installed, or if it stops on a node, traffic on that node is allowed again. `status` does not show this. It only tells
+  you that the policy exists. Monitor the enforcer, for example with an alert when one of its pods is not running.
 - If another `Admin` policy also has priority 0, Kubernetes does not say which one wins.
 - The policy covers all protocols, but we only tested TCP and UDP.
 - Each side of an isolation is one namespace. To isolate more, create one request for each pair.
