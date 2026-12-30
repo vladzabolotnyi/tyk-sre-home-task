@@ -10,6 +10,13 @@ cluster and acts on the requests you create with `kubectl`.
 
 A workload is an app running in the cluster, such as a Deployment or a StatefulSet.
 
+## Demo
+
+This video (92 seconds) shows both features on a real cluster. The long waits are sped up, and the voice is
+computer-generated. The sound is off at first, so turn it on in the player.
+
+https://github.com/user-attachments/assets/07fe444a-c510-4d28-a101-a8d694e0335a
+
 ## Try it
 
 You need Docker, [kind](https://kind.sigs.k8s.io/), kubectl, [Helm](https://helm.sh/) and Go 1.27. Helm is needed for
