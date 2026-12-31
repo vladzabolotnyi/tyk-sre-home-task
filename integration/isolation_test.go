@@ -191,6 +191,10 @@ func TestIsolationWarnsAboutNodePorts(t *testing.T) {
 			nodePort = newService(dashboard, "exposed", corev1.ServiceTypeNodePort)
 			create(t, cfg, nodePort)
 
+			// The tool counts pods only every 30 seconds, so they must exist before the request does.
+			readyPods(t, cfg, gateway.Namespace, gateway.Name)
+			readyPods(t, cfg, dashboard.Namespace, dashboard.Name)
+
 			isolation = newIsolation(gateway, dashboard, "")
 			deleteAfterTest(t, cfg, isolation)
 		})).
